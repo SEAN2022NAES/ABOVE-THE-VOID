@@ -14,7 +14,7 @@ using UnityEngine.UI;
 public class BlockIntroController : MonoBehaviour
 {
     /// <summary>图鉴页数（供 /level 2 1 n 的章节校验与页码显示）。</summary>
-    public const int PageCount = 5;
+    public const int PageCount = 6;
 
     public static BlockIntroController Instance { get; private set; }
 
@@ -154,8 +154,8 @@ public class BlockIntroController : MonoBehaviour
             nameZh = "终点",
             nameEn = "Goal",
             value = "z = 0",
-            descZh = "飞到 0 平面（基地）就算到终点：红块扣生命扣分，蓝块静默消失。判定看坐标，不看碰撞体。",
-            descEn = "Reaching the zero plane ends the run: red blocks cost lives and score, blue blocks vanish silently.",
+            descZh = "飞到 0 平面（基地）就算到终点：红块与紫块按体积扣分，蓝块、青块与绿块静默消失，金块直接判负。判定看坐标，不看碰撞体。",
+            descEn = "Reaching the zero plane ends the run: red and purple blocks cost score, blue, cyan and green vanish silently, gold is instant game over.",
             faceColor = UITheme.Purple,
             textColor = DarkOnFace
         };
@@ -193,8 +193,8 @@ public class BlockIntroController : MonoBehaviour
             nameZh = "名称",
             nameEn = "Name",
             value = "ATTACK",
-            descZh = "ATTACK 红块（会扣分，血 1~6）/ BOMB 蓝块（血固定 1，击毁不计分）。string，只能比较文字。",
-            descEn = "ATTACK red block (costs score, 1-6 hp) / BOMB blue block (1 hp, no score). A string, compare text only.",
+            descZh = "ATTACK 红 / BOMB 蓝 / SPLIT 紫 / CORE 金 / SPEED 青 / HEAL 绿，共六种。string，只能比较文字。",
+            descEn = "ATTACK red / BOMB blue / SPLIT purple / CORE gold / SPEED cyan / HEAL green - six types. A string, compare text only.",
             faceColor = UITheme.Alert,
             textColor = DarkOnFace
         };
@@ -221,20 +221,22 @@ public class BlockIntroController : MonoBehaviour
 
     private static readonly string[] TitlesZh =
     {
-        "方块图鉴 1/5 · 你一直在打的这个方块，到底是什么",
-        "方块图鉴 2/5 · 六个面：把它翻过来看",
-        "方块图鉴 3/5 · 起始点：它是从哪儿来的",
-        "方块图鉴 4/5 · 终点：它要去哪儿，到了会怎样",
-        "方块图鉴 5/5 · 名称与数据类型：为什么有的字段是 int，有的是 Vector3"
+        "方块图鉴 1/6 · 你一直在打的这个方块，到底是什么",
+        "方块图鉴 2/6 · 六个面：把它翻过来看",
+        "方块图鉴 3/6 · 起始点：它是从哪儿来的",
+        "方块图鉴 4/6 · 终点：它要去哪儿，到了会怎样",
+        "方块图鉴 5/6 · 名称与数据类型：为什么有的字段是 int，有的是 Vector3",
+        "方块图鉴 6/6 · 六种方块速查：颜色、打法与漏块后果"
     };
 
     private static readonly string[] TitlesEn =
     {
-        "Block guide 1/5 - What exactly are you shooting at",
-        "Block guide 2/5 - Six faces, seen from every side",
-        "Block guide 3/5 - Spawn: where it comes from",
-        "Block guide 4/5 - Goal: where it goes and what happens",
-        "Block guide 5/5 - Names and types: why int, float or Vector3"
+        "Block guide 1/6 - What exactly are you shooting at",
+        "Block guide 2/6 - Six faces, seen from every side",
+        "Block guide 3/6 - Spawn: where it comes from",
+        "Block guide 4/6 - Goal: where it goes and what happens",
+        "Block guide 5/6 - Names and types: why int, float or Vector3",
+        "Block guide 6/6 - Six block types at a glance: colour, tactic, leak result"
     };
 
     private static readonly string[] BodiesZh =
@@ -242,7 +244,7 @@ public class BlockIntroController : MonoBehaviour
         "先把它看清楚：屏幕上那个「方块」不是贴图，也不是特效。\n"
         + "它 = 一个可见模型 + 一份数据。模型只负责让你看见，真正被瞄准、被打掉的是数据。\n\n"
         + "代码里能读到的字段就这几项：\n"
-        + "    Name / Type   名字（ATTACK、BOMB）\n"
+        + "    Name / Type   名字（ATTACK、BOMB、SPLIT、CORE、SPEED、HEAL）\n"
         + "    Index         编号（本局第几个出生）\n"
         + "    Position      现在的位置（Vector3）\n"
         + "    Velocity      速度方向（Vector3）\n"
@@ -252,7 +254,7 @@ public class BlockIntroController : MonoBehaviour
         "这个立方体是一张图鉴卡：六个面各记一项 —— 行进面、终点、起始点、编号、名称、数据类型。\n"
         + "它一直慢慢转，正对镜头的那个面会被高亮，右边跟着换解释。\n\n"
         + "六面里唯一不能乱的是白色那一面：它永远朝飞行方向，叫行进面。\n"
-        + "真实方块里只有行进面是白的，其余五面按名字上色（红块 / 蓝块）。\n\n"
+        + "真实方块里只有行进面是白的，其余五面按类型上色（红 / 蓝 / 紫 / 金 / 青 / 绿）。\n\n"
         + "为什么要认面？因为 API 给你的 Position / Velocity 是世界坐标，\n"
         + "而你在屏幕上看到的是方块转到你面前的样子 —— 两边对得上，写代码才不会打错方向。",
 
@@ -265,24 +267,42 @@ public class BlockIntroController : MonoBehaviour
         + "为什么关心起始点？自动炮台必须趁它还在远处就算提前量；等飞到面前才开火，激光来不及。",
 
         "终点只有一个：0 平面 —— 你脚下基地所在的那个平面。\n"
-        + "    ATTACK 红块摸到它 → 扣生命、扣分\n"
-        + "    BOMB 蓝块摸到它   → 静默消失，不扣分（但它会挡在你和红块之间）\n\n"
+        + "    ATTACK 红块摸到它 → 按剩余体积扣分\n"
+        + "    SPLIT  紫块摸到它 → 同样按剩余体积扣分（碎块也各算一次）\n"
+        + "    BOMB   蓝块摸到它 → 静默消失，不扣分（但它会挡在你和红块之间）\n"
+        + "    SPEED  青块摸到它 → 静默消失，不扣分\n"
+        + "    HEAL   绿块摸到它 → 静默消失，不扣分（打掉才回血）\n"
+        + "    CORE   金块摸到它 → 直接 GAME OVER，没有第二次机会\n\n"
         + "判定看的是坐标，不是碰撞体：\n"
         + "    if (b.Position.z < 0f)   // 已经越过基地平面\n"
         + "（沿 X 轴来的看 x，沿 Y 轴来的看 y，三轴同理）\n\n"
         + "所以 Fire(new Vector3(A, B, C)) 的三个参数，就是「在这个平面上开炮」；\n"
         + "提前量算的就是「方块到达这个平面时，炮口该指向哪」。",
 
-        "名称当前只有两种：\n"
-        + "    ATTACK  红块，会扣分，血 1~6\n"
-        + "    BOMB    蓝块，血固定 1，击毁不计分\n\n"
+        "名称（Type）目前一共有六种，一眼认颜色最快：\n"
+        + "    ATTACK 红 / BOMB 蓝 / SPLIT 紫 / CORE 金 / SPEED 青 / HEAL 绿\n"
+        + "颜色与短标签由 BlockTypeCatalog 统一给出，HUD 上显示的就是同一套标签。\n\n"
         + "数据类型决定你能拿它做什么：\n"
         + "    int       HP / Index → 只能比大小、加减\n"
         + "    float     Volume / 秒数 → 可以带小数\n"
         + "    Vector3   Position / Velocity / Size → x / y / z 三个 float\n"
         + "    string    Name / Type → 只能比较文字，不能算数\n\n"
         + "常见错：把 Position 当成一个数来比较（它有三个分量）；把 string 写成 == 0。\n"
-        + "按右下「下一页」进入炮台 API 课，把这些字段真正用起来。"
+        + "六种方块各自的打法与漏块后果，见下一页速查表。",
+
+        "六种方块认颜色就够，剩下的规则都在这里：\n"
+        + "    ATTACK 红  血 1~6，击毁按体积 + 血量加分，漏过扣分\n"
+        + "    BOMB   蓝  血固定 1，击毁不加分但扣 1 点生命，漏过静默消失（会挡住激光）\n"
+        + "    SPLIT  紫  一击打碎，裂成 3 个小紫块继续飞，碎块不会再分裂\n"
+        + "    CORE   金  必须命中，漏过 0 平面直接 GAME OVER（准心提示 [MUST HIT]）\n"
+        + "    SPEED  青  本体飞得更快，击毁后全场慢动作约 2.5 秒（[SLOW-MO]）\n"
+        + "    HEAL   绿  血固定 1，击毁回 1 点生命（上限 5 点），漏过无惩罚（[HEAL +1]）\n\n"
+        + "代码里 Type 是字符串，判断写法和比较文字一样：\n"
+        + "    if (b.Type == \"CORE\")    // 金色重要块优先打\n"
+        + "    if (b.Type == \"SPLIT\")   // 打碎前先算好碎块往哪飞\n\n"
+        + "准心指着方块时，类型后面会追加极短提示：\n"
+        + "    [MUST HIT] 必须打   [SPLITS x3] 会裂成三块   [SLOW-MO] 击毁送慢动作   [HEAL +1] 回 1 点生命\n"
+        + "按右下「开始 API 课 ›」进入 Level 2 - Part 2，把这些字段真正用起来。"
     };
 
     private static readonly string[] BodiesEn =
@@ -290,7 +310,7 @@ public class BlockIntroController : MonoBehaviour
         "Look closely: the block on screen is not a texture and not a particle effect.\n"
         + "It is a visible mesh plus a data record. The mesh only makes it visible; the data is what gets targeted and destroyed.\n\n"
         + "This is all the data code can read:\n"
-        + "    Name / Type   ATTACK, BOMB\n"
+        + "    Name / Type   ATTACK, BOMB, SPLIT, CORE, SPEED, HEAL\n"
         + "    Index         spawn order in this run\n"
         + "    Position      current position (Vector3)\n"
         + "    Velocity      direction and speed (Vector3)\n"
@@ -300,7 +320,7 @@ public class BlockIntroController : MonoBehaviour
         "This cube is a reference card: six faces, each remembering one thing - facing, goal, spawn, index, name, data types.\n"
         + "It keeps turning slowly; whichever face points at the camera is highlighted and explained on the right.\n\n"
         + "Only one rule is fixed: the white face always points where the block flies.\n"
-        + "On real blocks only that face is white; the other five take the block colour (red / blue).\n\n"
+        + "On real blocks only that face is white; the other five take the block colour (red / blue / purple / gold / cyan / green).\n\n"
         + "Why care about faces? Position and Velocity are world space coordinates,\n"
         + "while what you see is the cube turned toward you - matching both keeps your aiming code correct.",
 
@@ -313,24 +333,42 @@ public class BlockIntroController : MonoBehaviour
         + "Why it matters: an automatic turret must lead the target while it is still far away. Firing only when it is close is too late.",
 
         "There is exactly one goal: the zero plane - the plane of the base under your feet.\n"
-        + "    ATTACK block reaching it -> lose a life, lose score\n"
-        + "    BOMB block reaching it   -> disappears silently, no penalty (but it blocks your ray to red blocks)\n\n"
+        + "    ATTACK block reaching it -> score penalty by remaining volume\n"
+        + "    SPLIT block reaching it  -> same penalty (each shard counts as well)\n"
+        + "    BOMB block reaching it   -> disappears silently, no penalty (but it blocks your ray)\n"
+        + "    SPEED block reaching it  -> disappears silently, no penalty\n"
+        + "    HEAL block reaching it   -> disappears silently, no penalty (kill it to heal)\n"
+        + "    CORE block reaching it   -> instant GAME OVER, no second chance\n\n"
         + "The check uses coordinates, not colliders:\n"
         + "    if (b.Position.z < 0f)   // already past the base plane\n"
         + "(blocks coming along X check x, along Y check y - same idea on every axis)\n\n"
         + "So Fire(new Vector3(A, B, C)) means \"fire at this plane\",\n"
         + "and leading a target is just predicting where the turret should aim when the block arrives there.",
 
-        "There are two names for now:\n"
-        + "    ATTACK  red block, costs score, hp 1-6\n"
-        + "    BOMB    blue block, hp fixed at 1, destroying it gives no score\n\n"
+        "There are six names (Type) for now - colour is the fastest way to tell them apart:\n"
+        + "    ATTACK red / BOMB blue / SPLIT purple / CORE gold / SPEED cyan / HEAL green\n"
+        + "Colours and short tags all come from BlockTypeCatalog, the same tags the HUD shows.\n\n"
         + "The data type decides what you can do with it:\n"
         + "    int       HP / Index -> compare, add, subtract\n"
         + "    float     Volume / seconds -> decimals allowed\n"
         + "    Vector3   Position / Velocity / Size -> three floats x / y / z\n"
         + "    string    Name / Type -> compare text only, no maths\n\n"
         + "Common mistakes: treating Position as a single number (it has three parts); comparing a string with 0.\n"
-        + "Press Next to enter the tower API course and actually use these fields."
+        + "How to fight each type and what a leak costs is on the next page.",
+
+        "Six block types, colour first, rules second:\n"
+        + "    ATTACK red    1-6 hp, destroying it pays score by volume and hp, leaking costs score\n"
+        + "    BOMB   blue   hp fixed at 1, killing it costs 1 life and gives nothing (it blocks rays)\n"
+        + "    SPLIT  purple one hit shatters it into 3 small purple blocks that keep flying\n"
+        + "    CORE   gold   must be hit - reaching the zero plane is an instant GAME OVER ([MUST HIT])\n"
+        + "    SPEED  cyan   flies faster; destroying it slows the whole field for about 2.5 s ([SLOW-MO])\n"
+        + "    HEAL   green  hp fixed at 1, killing it restores 1 life (max 5), leaking costs nothing ([HEAL +1])\n\n"
+        + "Type is a string, so the check is plain text comparison:\n"
+        + "    if (b.Type == \"CORE\")    // gold core block first\n"
+        + "    if (b.Type == \"SPLIT\")   // plan the shards before you shatter it\n\n"
+        + "While the crosshair is on a block the type gets a very short marker:\n"
+        + "    [MUST HIT] must hit   [SPLITS x3] splits into three   [SLOW-MO] kill for slow motion   [HEAL +1] restores 1 life\n"
+        + "Press \"Start the API course >\" to enter Level 2 - Part 2 and actually use these fields."
     };
 
     // ================== 生命周期 ==================

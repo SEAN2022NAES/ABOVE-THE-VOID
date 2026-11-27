@@ -99,7 +99,7 @@ public class CodeEditorController : MonoBehaviour
     private const float ReSplitTopPadAlpha = 0.10f;
     private const float ReSplitTopPadHoverAlpha = 0.30f;
     private const float ErrorSplitTopPadAlpha = 0.10f;      // 红线上方归属区的常态淡红：只是薄薄一层，绝不当实线用
-    private const float ErrorSplitTopPadHoverAlpha = 0.30f;  // 鼠标压上去后的提亮上限：仍保持淡色，只比常态更明显一点
+    private const float ErrorSplitTopPadHoverAlpha = 0.30f;
     // 折中口径：紫线以上 6px 缝隙已改为透明（不算窗内留白），可见窗顶就是紫线下沿，
     // 所以底部留白 = 呼吸位 6 + 紫线高度的一半 2 = 8，让文字在「线到底边」之间视觉居中。
     private const float ReBottomInset = ReSplitBreath + ReSplitLineHeight * 0.5f;
@@ -166,6 +166,51 @@ public class CodeEditorController : MonoBehaviour
     private readonly List<string> redoList = new List<string>();  // 重做栈
     private string lastCommittedText = "";
     private const int MaxUndoSteps = 100;
+
+    // ---------------- 智能撤销：编辑分组 ----------------
+    // 原生 InputField 的撤销是逐次的，自实现栈又是「每次 onValueChanged 就压一格」，
+    // 结果就是粘贴 500 行后按 Ctrl+Z 只能一格一格往回退。这里给每次快照打一个「编辑类型」：
+    //   Typing —— 单字符增删（连续打字合并成一块）；
+    //   Paste  —— Ctrl+V / Ctrl+X 登记后的文本替换（连续多次粘贴合并成一块）；
+    //   Bulk   —— 一次性大改动（载入文件、光标区间大段替换等），永远独立成一格。
+    // 同类型且间隔在 UndoCoalesceSeconds 内、整组不超过 UndoGroupMaxSpanSeconds 时不再压新快照，
+    // 于是「一次粘贴 = 一个撤销块」，Ctrl+Z 一下退回粘贴之前。
+    private enum UndoEditKind
+    {
+        None = 0,
+        Typing = 1,
+        Paste = 2,
+        Bulk = 3
+    }
+
+    private UndoEditKind lastUndoKind = UndoEditKind.None;
+    private float lastUndoKindTime = -1000f;   // 上一次快照的时刻（间隔超过合并窗口就开新组）
+    private float undoGroupStartTime = -1000f; // 当前分组的起始时刻（防「一直打字永不合组上限」）
+    private float pasteIntentUntil = -1000f;   // 粘贴意图的有效期（按下 Ctrl+V/X 后短暂有效）
+    private const float UndoCoalesceSeconds = 0.9f;
+    private const float UndoGroupMaxSpanSeconds = 5f;         // 粘贴 / 大段改写：连续操作整组上限
+    private const float UndoGroupMaxSpanTypingSeconds = 2f;   // 打字：只合并最近两秒内的输入，避免一次退掉整段手写
+
+    // ---------------- Level 3 代码持久化 ----------------
+    // 需求：Level 3 判负（Game Over）后代码区内容不丢，退出关卡 / 退出游戏再进 Level 3 时恢复上次退出时的代码；
+    // 只有「从未编辑过」的首次打开才显示示范代码（DEFAULT_CODE）。
+    // 存档只归属 Level 3（教学关的骨架代码不写盘），写入时机：编辑器关闭（含判负强关）、编辑器打开期间每 2 秒、
+    // 应用失焦 / 退出。codeOwnerLevel 记录「当前内存里的代码属于哪一关」，避免关卡切换瞬间把上一关代码误存成 Level 3。
+    private const string Level3CodePrefKey = "atv.codeEditor.level3Code";
+    private const string Level3CodeFlagPrefKey = "atv.codeEditor.level3CodeSaved";
+    private const int CodePersistLevel = 3;
+    private const int MaxPersistedCodeChars = 200000;
+    private const float CodePersistIntervalSeconds = 2f;
+    private int codeOwnerLevel = -1;                  // 内存代码归属的关卡（-1 = 未归属 / 已作废）
+    private string lastPersistedLevel3Code;           // 上次落盘的文本（相同就不重复写盘）
+    private float nextPersistCheckTime = -1000f;      // 下一次节流落盘的检查时刻（unscaledTime）
+
+    // ---------------- 单帧执行超时（死循环）保护 ----------------
+    // 用户代码在 Update 里被 Invoke 一次即「一帧」，若里面写了 while(true) 之类，主线程会直接卡死，
+    // 编辑器再也回不来。这里用 Stopwatch 量一次调用耗时：超过 RuntimeFrameBudgetMs 即判定 RE，
+    // 停止 runner 并判负（保留分数 + 提示因 RE 阵亡），把控制权交还玩家。
+    private const double RuntimeFrameBudgetMs = 1000.0;
+    private double lastFrameElapsedMs;                // 最近一次用户代码单帧耗时（毫秒，状态栏 / 日志用）
     private const int CodeFontSizeMin = 12;   // Ctrl+滚轮缩放的字体下限
     private const int CodeFontSizeMax = 40;   // Ctrl+滚轮缩放的字体上限
 
@@ -219,16 +264,25 @@ public class CodeEditorController : MonoBehaviour
     private const float ClickCaretFixWindow = 0.5f; // 点击落点守卫窗口时长（秒）：覆盖 InputField 首激活延后改写光标的过程
     private const int SegHardLimit = 15500;     // 单块字符数硬上限（超过即重新切分，仍低于 16383 顶点上限）
 
-    // 分段拼接处的「禁写」斜纹带：每块末尾因拼接多出的那一行（真实代码行之外）用主题色 45° 斜线填满，
-    // 表示该行不能写代码，避免看起来像可编辑的空白行。
-    private Texture2D segmentStripeTex;          // 运行时生成的斜纹纹理（白色斜线 + 透明底，Repeat 平铺）
-    private const int StripeTexSize = 16;        // 斜纹纹理边长（像素）
-    private const float SegmentStripeAlpha = 0.22f; // 斜纹带透明度（主题色叠在深底上，可见但不刺眼）
-
     // 拖拽选区越界抑制（指针仍在代码视口内才记录合法选区，拖到区外立即回滚）
     private bool selectionDragInside;
     private int lastValidSelectionAnchor = -1;
     private int lastValidSelectionFocus = -1;
+
+    // Ctrl+A 全选：uGUI 原生全选只在输入框「已经聚焦」时才生效，而本编辑器点完代码区后焦点常滞后一帧、
+    // 还会被点击落点守卫在同一帧压成单点选区，所以由控制器显式接管。
+    // 全选保持窗口：期间每帧重申一次选区，压住「InputField 激活后把光标重置成末尾单点」的异步改写。
+    private float selectAllHoldUntil = -1000f;
+    private const float SelectAllHoldSeconds = 0.3f;
+
+    // 撤销 / 重做后「把选区折成单点光标」的待办：撤销前为了让原生撤销不插一手会把输入框失焦，
+    // 而 ActivateInputField 只置了个标志，真正的聚焦发生在之后某帧 InputField 自己的 LateUpdate 里，
+    // 那一步会按 m_OnFocusSelectAll 执行一次 SelectAll()，把 anchor=0 / focus=len 写回去。
+    // 于是「激活之前」落的单点光标必然被这次全选覆盖，屏幕上就留下一整段高亮（看起来像整篇被选中）。
+    // 所以落光标只是第一步，必须在激活真正发生之后再核对并折一次。
+    private int historyCaretCollapsePos = -1;            // 待折叠到的全文全局光标位置（-1 = 无待办）
+    private float historyCaretCollapseUntil = -1000f;    // 待办窗口截止时间（unscaledTime 秒）
+    private const float HistoryCaretCollapseSeconds = 0.45f;
 
     // 开关状态
     private bool wasPausedBeforeOpen;
@@ -305,6 +359,11 @@ public class CodeEditorController : MonoBehaviour
     /// </summary>
     public void ResetCodeToDefault()
     {
+        // 回厂重置一并清掉 Level 3 代码存档：否则下次进 Level 3 又会被恢复成旧代码，
+        // 玩家会以为「回厂没生效」。
+        ClearSavedLevel3Code();
+        lastPersistedLevel3Code = null;
+
         if (inputField == null)
         {
             defaultCodeFilled = false; // UI 未构建：下次 Open() 时自动填入 DEFAULT_CODE
@@ -352,12 +411,19 @@ public class CodeEditorController : MonoBehaviour
         // 这次关卡切换通常由一次 Enter（指令框确认）触发，先屏蔽到按键抬起，避免同一次 Enter 又打开编辑器
         suppressOpenUntilRelease = true;
 
-        // 3) 内容与撤销栈清回出厂空白：defaultCodeFilled=false 让下次 Open() 重新填入默认示例
+        // 3) 先把「即将离开的这一关」的代码落盘（Level 3 存档），再清内存 —— 顺序不能反
+        PersistLevel3Code(true);
+
+        // 4) 内容与撤销栈清回出厂空白：defaultCodeFilled=false 让下次 Open() 重新填充
+        //   （Level 3 会优先从存档恢复上次的代码，其它关填示范代码）
         defaultCodeFilled = false;
         lastCommittedText = string.Empty;
+        lastPersistedLevel3Code = null;
+        codeOwnerLevel = -1;
         lastCaretPos = -1;
         undoList.Clear();
         redoList.Clear();
+        ResetUndoGrouping();
 
         if (inputField != null)
         {
@@ -373,6 +439,21 @@ public class CodeEditorController : MonoBehaviour
         }
 
         Debug.Log("[CodeEditor] 关卡切换：编辑器已复位（runner 停止、代码清空、撤销栈清空）");
+    }
+
+    // ---------------- Level 3 代码持久化的生命周期兜底 ----------------
+
+    /// <summary>退出游戏前把 Level 3 代码落盘（正常关闭走 Close，这里是「直接退出」的保险）。</summary>
+    private void OnApplicationQuit()
+    {
+        PersistLevel3Code(true);
+    }
+
+    /// <summary>切到后台 / 窗口失焦时落盘：玩家直接关闭窗口 / Alt+F4 也不会丢代码。</summary>
+    private void OnApplicationFocus(bool hasFocus)
+    {
+        if (!hasFocus)
+            PersistLevel3Code(true);
     }
 
     // ---------------- 高亮配色 ----------------
@@ -725,6 +806,10 @@ public class CodeEditorController : MonoBehaviour
         {
             RefreshContentOnViewportResize(); // 窗口 / 编辑器尺寸变化后先重算内容尺寸与滚动范围
             UpdateActiveSegmentFromSelection(); // 点击哪个分块就把该块的 InputField 视为活动块（单块时恒为 0）
+            EnforceSegmentCaretClamp(); // 中间块末位空行不占位，光标不许停在那一行（否则被下一块盖住，看不见也打不进字）
+            // 撤销 / 重做落光标后，把「整块全选」的视觉残留折成单点光标。
+            // 必须放在读光标位置之前：折完先同步基准，下面的 cp 判定才不会把这次折叠当成玩家移动光标而跟随滚动。
+            TickHistoryCaretCollapse();
             // 光标位置比较必须用「全文全局位置」：caretPosition 只是块内下标，跨块时既不能比较也不能
             // 判断是否有移动（两块块内值偶然相同就会漏检，切换块时又会误判成跳行）。全局值才是唯一可比的量。
             int cp = GlobalCaretPosition();
@@ -807,8 +892,19 @@ public class CodeEditorController : MonoBehaviour
                 }
             }
 
+            // 智能撤销：先登记「粘贴意图」——按下 Ctrl+V / Ctrl+X 后的一小段时间内发生的文本变化
+            // 一律算作粘贴块的一部分，连续粘贴多次也只占一个撤销步（详见 RecordSnapshotForUndo）。
+            DetectPasteIntent();
+
             // Ctrl+Z / Ctrl+Y（撤销 / 重做）：自实现栈兜底，失焦屏蔽原生撤销防止双触发
             HandleUndoRedoShortcuts();
+
+            // Ctrl+A 全选（原生全选只在已聚焦时生效，且会被落点守卫压回单点选区，这里显式接管）
+            HandleSelectAllShortcut();
+            TickSelectAllHold();
+
+            // Level 3 代码持久化：编辑器打开期间每 2 秒落盘一次，避免崩溃 / 强制结束丢掉刚写的代码
+            TickCodePersistence();
 
             TickErrorSplitInputDrag(); // 红条的自管拖动：按下即接管，不靠 EventSystem 的拖动阈值
             UpdateScrollBars(); // 每帧兜底：内容溢出即显示滚动块，放得下即隐藏
@@ -818,12 +914,22 @@ public class CodeEditorController : MonoBehaviour
         // 用户代码每帧驱动炮台（编辑器关闭且游戏未暂停时）
         if (runnerActive && !IsOpen && Time.timeScale > 0f && runnerMethod != null && tower != null)
         {
+            // 单帧耗时计时：一次 Invoke 就是「用户代码的一帧」。用 Stopwatch 的高精度计数器量它
+            //（不受 Time.timeScale 影响），超过 RuntimeFrameBudgetMs 就按「疑似死循环」判 RE。
+            long frameStartTicks = System.Diagnostics.Stopwatch.GetTimestamp();
+            bool frameFaulted = false;
+            // 循环守卫：每次调用用户代码之前重置「本帧已耗时」窗口，
+            // 注入到循环体开头的 global::LoopGuard.Tick() 只统计本帧的循环耗时，
+            // 不会把上一帧的耗时累加进来误杀正常代码。
+            LoopGuard.BeginFrame();
+
             try
             {
                 runnerMethod.Invoke(runnerInstance, new object[] { tower });
             }
             catch (System.Exception e)
             {
+                frameFaulted = true;
                 StopRunner();
                 System.Exception baseEx = e.GetBaseException();
                 string msg = baseEx.Message;
@@ -835,6 +941,11 @@ public class CodeEditorController : MonoBehaviour
                 Debug.LogError("[CodeEditor] 运行时错误：" + msg);
                 Debug.LogException(e);
 
+                // 循环守卫抛出的死循环 RE：与「单帧超时」同口径交给生命系统按 RE 处理
+                //（教学关生命系统关闭，只留日志与紫色 RE 窗口记录，不判负）。
+                if (baseEx is LoopGuardException)
+                    LivesManager.NotifyRuntimeError(msg);
+
                 // 教学演示：把编辑器重新打开，让玩家当场看到紫色 RE 窗口（不重开就只有日志，紫窗在关着的编辑器里）
                 if (AutoOpenOnRuntimeError && !IsOpen)
                 {
@@ -842,7 +953,50 @@ public class CodeEditorController : MonoBehaviour
                     OpenReZonePanel();
                 }
             }
+
+            // 超时判定：只对「本次调用正常返回且 runner 仍在跑」的帧生效
+            //（抛异常的帧已按上面的 RE 链路处理过，不再重复判负）
+            if (!frameFaulted && runnerActive)
+            {
+                long elapsedTicks = System.Diagnostics.Stopwatch.GetTimestamp() - frameStartTicks;
+                lastFrameElapsedMs = elapsedTicks * 1000.0 / System.Diagnostics.Stopwatch.Frequency;
+                if (lastFrameElapsedMs > RuntimeFrameBudgetMs)
+                    HandleFrameTimeout(lastFrameElapsedMs);
+            }
         }
+    }
+
+    /// <summary>
+    /// 单帧执行超时（死循环）判负：用户代码在 Update 里被 Invoke 一次即一帧，
+    /// 若里面写了 while(true) / 超长循环，主线程会被钉死，游戏再也回不来。
+    /// 这里在「本次调用已返回、但耗时超过 RuntimeFrameBudgetMs」时判定为 RE：
+    ///   · 停止 runner（不再每帧驱动炮台，避免下一次调用再把玩家卡死）；
+    ///   · 把 RE 详情写进紫色 RE 窗口（按 F11 / 重新打开编辑器即可看到）；
+    ///   · 通知生命值系统按「运行时错误」判负 —— 保留本局分数弹出 GAME OVER，并提示因 RE 阵亡；
+    ///   · 教学关（生命系统关闭）不判负，只在日志与 RE 面板里留下记录，不打断教学流程。
+    /// 注意：这是「事后判定」，无法中断已经卡死的调用——真正让本帧返回的是用户代码自己退出；
+    /// 但 1 秒的阈值足以把「这一帧明显不正常」的代码当场判死，而不是让它在后台反复卡帧。
+    /// </summary>
+    private void HandleFrameTimeout(double elapsedMs)
+    {
+        // 先停 runner：后面任何一步出问题，都不会再触发下一次调用
+        StopRunner();
+
+        string detail = Localization.Pick(
+            "运行时错误（RE）：单帧执行耗时 " + elapsedMs.ToString("0") + " ms，超过 " +
+            ((int)RuntimeFrameBudgetMs) + " ms 上限（疑似死循环 / 超长循环）。",
+            "Runtime error (RE): one frame took " + elapsedMs.ToString("0") + " ms, over the " +
+            ((int)RuntimeFrameBudgetMs) + " ms budget (infinite / overly long loop).");
+
+        AppendRuntimeError(detail);
+        Debug.LogError("[CodeEditor] " + detail);
+        lastFrameElapsedMs = elapsedMs;
+
+        // 判负：Level 3 等启用了生命值的关卡会弹出 GAME OVER（分数保留，副标题写明因 RE 阵亡）
+        LivesManager.NotifyRuntimeError(
+            Localization.Pick("单帧 " + elapsedMs.ToString("0") + " ms 超出 " + ((int)RuntimeFrameBudgetMs) + " ms 上限（疑似死循环）",
+                              "One frame took " + elapsedMs.ToString("0") + " ms, over the " +
+                              ((int)RuntimeFrameBudgetMs) + " ms budget (likely infinite loop)"));
     }
 
     /// <summary>
@@ -1060,14 +1214,27 @@ public class CodeEditorController : MonoBehaviour
         ApplyBottomReservedHeight(); // 打开时按当前底部指导框高度收窄整体高度（上代码 / 下指导，互不重叠）
         if (enterPromptRt != null)
             enterPromptRt.gameObject.SetActive(false); // 进场提示在打开编辑器后消失
+        // 代码归属：登记「当前内存里的代码属于哪一关」，Level 3 持久化写盘 / 读盘的判据都依赖它
+        codeOwnerLevel = GameProgress.CurrentLevel;
+
         if (!defaultCodeFilled)
         {
-            SetFullCode(DefaultCode, 0); // 首次打开填入示例代码（内部分段判定；注释语言跟随当前语言）
+            // 首次打开才填示范代码。但 Level 3 例外：只要盘上有存档（玩家上次编辑过、含判负前那一次），
+            // 就恢复上次退出时的代码 —— 于是「GAME OVER 退出关卡 → 重新进 Level 3」看到的是自己的代码，
+            // 而不是被示范代码覆盖。
+            string savedCode = null;
+            bool restored = codeOwnerLevel == CodePersistLevel && TryLoadLevel3Code(out savedCode) && savedCode != null;
+            SetFullCode(restored ? savedCode : DefaultCode, 0); // 首次打开填入示例代码（内部分段判定；注释语言跟随当前语言）
             defaultCodeFilled = true;
+            if (restored)
+                Debug.Log("[CodeEditor] Level 3 已恢复上次保存的代码（" + savedCode.Length + " 字符）");
         }
         lastCommittedText = GetFullCode();
+        lastPersistedLevel3Code = lastCommittedText;
         undoList.Clear();
         redoList.Clear();
+        ResetUndoGrouping();
+        nextPersistCheckTime = Time.unscaledTime + CodePersistIntervalSeconds;
         RefreshCodeView(); // 刷新高亮 / 行号 / 内容高度与滚动位置
         // 打开时强制滚到代码最上面（优先级高于鼠标行缩放锚点残留位置与光标行跟随）
         if (codeRt != null)
@@ -1108,6 +1275,11 @@ public class CodeEditorController : MonoBehaviour
     {
         if (!IsOpen)
             return;
+
+        // Level 3 代码落盘：关闭编辑器（含判负时的强关、ESC 退出）前先存一次，
+        // 保证「GAME OVER 之后退出关卡 / 退出游戏，再进 Level 3」能恢复刚写的代码。
+        // 必须在 editorRoot 关掉之前取文本（GetFullCode 依赖分块输入框仍处于有效状态）。
+        PersistLevel3Code(true);
 
         editorRoot.SetActive(false);
         if (filePickerRoot != null)
@@ -1212,6 +1384,29 @@ public class CodeEditorController : MonoBehaviour
 
         string fullSource = WrapUserCode(layout, out string className, out int[] templateLineToUser);
 
+        // 死循环静态体检：这是「运行时单帧 1 秒超时判定」之前的一道闸。
+        // 真·裸死循环（while(true) 且体内没有任何出口）会让主线程永久卡住，连超时判定都执行不到，
+        // 只能靠编译前扫出来 —— 命中即按 RE 处理（不运行、紫窗提示、判负），把「游戏卡死」换成「可恢复的阵亡」。
+        string loopSnippet;
+        if (FindObviousInfiniteLoop(userCode, out loopSnippet))
+        {
+            StopRunner();
+            string loopMsg = Localization.Pick(
+                "运行时错误（RE）：检测到没有出口的死循环 " + loopSnippet +
+                "（循环体为空语句、单语句或花括号块，且都不含 break / return / throw / goto）。它会让游戏卡死，已在运行前判定为 RE。请给循环加上退出条件。",
+                "Runtime error (RE): loop " + loopSnippet +
+                " has no exit (its body is an empty statement, a single statement or a block, with no break / return / throw / goto). It would freeze the game, so it is treated as RE before running.");
+            AppendRuntimeError(loopMsg);
+            Debug.LogError("[CodeEditor] " + loopMsg);
+            if (!IsOpen)
+                Open();
+            OpenReZonePanel();
+            LivesManager.NotifyRuntimeError(
+                Localization.Pick("代码含无出口死循环 " + loopSnippet + "（已阻止卡死）",
+                                  "Code contains an exit-less loop " + loopSnippet + " (freeze prevented)"));
+            return;
+        }
+
         StopRunner(); // 编译前停掉旧 runner，避免重复运行
         ClearRuntimeErrorPanel(); // 每次编译清空紫色 RE 窗口：CE（红）与 RE（紫）互不混淆
 
@@ -1228,6 +1423,242 @@ public class CodeEditorController : MonoBehaviour
             Debug.LogError("[CodeEditor] 编译异常：" + e.GetBaseException().Message);
             Debug.LogException(e);
         }
+    }
+
+    /// <summary>
+    /// 扫描「明显没有出口的死循环」：while (true) / for (;;)，且循环体内不含任何
+    /// break / return / throw / goto / yield。
+    /// 循环体四种形态全部覆盖（早期版本放过前三种，导致 while (true); 直接锁死主线程）：
+    ///   · 空语句体 while (true) ;
+    ///   · 空块体   while (true) { }
+    ///   · 单语句体 while (true) Do();    → 取出该语句文本再查出口关键字
+    ///   · 花括号块 while (true) { ... }
+    /// 不误伤：
+    ///   · do { ... } while (true);（while 是出口判定而非循环入口，先认 do 尾巴放过）
+    ///   · 条件非恒真的 while / for（for 只判三段的第二段为空或 true）
+    ///   · 体内任意位置出现 break / return / throw / goto / yield 的循环
+    ///   · 注释与字符串 / 字符字面量里的 while(true) 先被抹掉，不参与判定
+    /// </summary>
+    private bool FindObviousInfiniteLoop(string code, out string snippet)
+    {
+        snippet = string.Empty;
+        if (string.IsNullOrEmpty(code))
+            return false;
+
+        string scan = MaskLiteralsAndComments(code);
+        for (int i = 0; i < scan.Length; i++)
+        {
+            bool isWhile = IsWordAt(scan, i, "while");
+            bool isFor = !isWhile && IsWordAt(scan, i, "for");
+            if (!isWhile && !isFor)
+                continue;
+
+            // do { ... } while (true); 的 while 只是判断是否继续下一轮，本身不是循环入口。
+            if (isWhile && IsDoWhileTail(scan, i))
+                continue;
+
+            int p = SkipSpaces(scan, i + (isWhile ? 5 : 3));
+            if (p >= scan.Length || scan[p] != '(')
+                continue;
+            int condEnd = MatchBracket(scan, p, '(', ')');
+            if (condEnd < 0)
+                continue;
+
+            string cond = scan.Substring(p + 1, condEnd - p - 1)
+                              .Replace(" ", string.Empty)
+                              .Replace("\t", string.Empty)
+                              .Replace("\r", string.Empty)
+                              .Replace("\n", string.Empty);
+            bool neverEnds = isWhile ? cond == "true" : IsForConditionAlwaysTrue(cond);
+            if (!neverEnds)
+                continue;
+
+            int bodyStart = SkipSpaces(scan, condEnd + 1);
+            if (bodyStart >= scan.Length)
+                continue;
+
+            string body;
+            if (scan[bodyStart] == '{')
+            {
+                int bodyEnd = MatchBracket(scan, bodyStart, '{', '}');
+                if (bodyEnd < 0)
+                    continue;
+                body = scan.Substring(bodyStart + 1, bodyEnd - bodyStart - 1);
+            }
+            else
+            {
+                // 单语句体：可能是 ; 空语句、也可能是 while (true) Foo(); 这样的一条语句。
+                int stmtEnd = FindStatementEnd(scan, bodyStart);
+                if (stmtEnd <= bodyStart)
+                    continue;
+                body = scan.Substring(bodyStart, stmtEnd - bodyStart);
+            }
+
+            if (HasExitKeyword(body))
+                continue;
+
+            int lineEnd = scan.IndexOf('\n', i);
+            if (lineEnd < 0)
+                lineEnd = scan.Length;
+            snippet = scan.Substring(i, Mathf.Min(lineEnd - i, 60)).Trim();
+            return true;
+        }
+        return false;
+    }
+
+    /// <summary>
+    /// for 的恒真判定：只看三段式里的条件段（第二段）。
+    /// for (;;) / for (; ;) / for (;; i++) / for (;true;) 都算恒真；
+    /// for (int i = 0; i &lt; n; i++) 这类条件非空即不算。
+    /// </summary>
+    private static bool IsForConditionAlwaysTrue(string condNoSpace)
+    {
+        string[] parts = condNoSpace.Split(';');
+        if (parts.Length < 3)
+            return false;
+        string middle = parts[1].Trim();
+        return middle.Length == 0 || middle == "true";
+    }
+
+    /// <summary>
+    /// 从单语句循环体的起点出发，返回这条语句结束后的位置（顶层分号之后）。
+    /// 遇到外层闭合括号说明语句已越界，就停在闭合处。
+    /// </summary>
+    private static int FindStatementEnd(string s, int start)
+    {
+        int depth = 0;
+        for (int i = start; i < s.Length; i++)
+        {
+            char c = s[i];
+            if (c == '{' || c == '(' || c == '[')
+                depth++;
+            else if (c == '}' || c == ')' || c == ']')
+            {
+                depth--;
+                if (depth < 0)
+                    return i;
+            }
+            else if (c == ';' && depth == 0)
+                return i + 1;
+        }
+        return s.Length;
+    }
+
+    /// <summary>
+    /// while 是否为 do { ... } while (...); 的尾巴（此时 while 不是循环入口，不能判死循环）。
+    /// 支持带花括号的 do { } while 与单语句的 do X(); while 两种写法。
+    /// </summary>
+    private static bool IsDoWhileTail(string s, int whileIdx)
+    {
+        int q = whileIdx - 1;
+        while (q >= 0 && char.IsWhiteSpace(s[q]))
+            q--;
+        if (q < 0)
+            return false;
+
+        if (s[q] == '}')
+        {
+            // do { ... } while (...) —— 从 } 反查配对的 { ，再看 { 前面是不是 do
+            int open = MatchBracketBackward(s, q, '{', '}');
+            if (open < 0)
+                return false;
+            int r = open - 1;
+            while (r >= 0 && char.IsWhiteSpace(s[r]))
+                r--;
+            return r >= 1 && IsWordAt(s, r - 1, "do");
+        }
+
+        if (s[q] == ';')
+        {
+            // do X(); while (...) —— 回退到这条语句的起点（上一个 ; { } 之后）再看是不是 do
+            int stmtStart = q - 1;
+            while (stmtStart >= 0 && s[stmtStart] != ';' && s[stmtStart] != '{' && s[stmtStart] != '}')
+                stmtStart--;
+            stmtStart = SkipSpaces(s, stmtStart + 1);
+            return IsWordAt(s, stmtStart, "do");
+        }
+
+        return false;
+    }
+
+    /// <summary>从 closeIndex 处的闭括号出发，返回与之配对的开括号索引；找不到返回 -1。</summary>
+    private static int MatchBracketBackward(string s, int closeIndex, char open, char close)
+    {
+        if (s == null || closeIndex < 0 || closeIndex >= s.Length || s[closeIndex] != close)
+            return -1;
+        int depth = 0;
+        for (int i = closeIndex; i >= 0; i--)
+        {
+            if (s[i] == close)
+                depth++;
+            else if (s[i] == open)
+            {
+                depth--;
+                if (depth == 0)
+                    return i;
+            }
+        }
+        return -1;
+    }
+
+    /// <summary>循环体内是否存在任何「可能离开循环」的关键字。</summary>
+    private static bool HasExitKeyword(string body)
+    {
+        return ContainsWord(body, "break") || ContainsWord(body, "return") ||
+               ContainsWord(body, "throw") || ContainsWord(body, "goto") ||
+               ContainsWord(body, "yield");
+    }
+
+    private static bool ContainsWord(string s, string word)
+    {
+        int idx = 0;
+        while ((idx = s.IndexOf(word, idx, System.StringComparison.Ordinal)) >= 0)
+        {
+            if (IsWordAt(s, idx, word))
+                return true;
+            idx += word.Length;
+        }
+        return false;
+    }
+
+    /// <summary>idx 处是否为独立单词（前后都不是标识符字符）。</summary>
+    private static bool IsWordAt(string s, int idx, string word)
+    {
+        if (s == null || idx < 0 || idx + word.Length > s.Length)
+            return false;
+        if (string.CompareOrdinal(s, idx, word, 0, word.Length) != 0)
+            return false;
+        bool leftOk = idx == 0 || !IsIdentChar(s[idx - 1]);
+        int after = idx + word.Length;
+        bool rightOk = after >= s.Length || !IsIdentChar(s[after]);
+        return leftOk && rightOk;
+    }
+
+    private static int SkipSpaces(string s, int i)
+    {
+        while (i < s.Length && char.IsWhiteSpace(s[i]))
+            i++;
+        return i;
+    }
+
+    /// <summary>从 openIndex 处的开括号出发，返回与之配对的闭括号索引；找不到返回 -1。</summary>
+    private static int MatchBracket(string s, int openIndex, char open, char close)
+    {
+        if (s == null || openIndex < 0 || openIndex >= s.Length || s[openIndex] != open)
+            return -1;
+        int depth = 0;
+        for (int i = openIndex; i < s.Length; i++)
+        {
+            if (s[i] == open)
+                depth++;
+            else if (s[i] == close)
+            {
+                depth--;
+                if (depth == 0)
+                    return i;
+            }
+        }
+        return -1;
     }
 
     /// <summary>编译用户代码：编辑器内用原有 CSharpCodeProvider，打包版走系统 csc.exe（便携编译器）；失败返回 null（错误已输出）。</summary>
@@ -1766,6 +2197,143 @@ public class CodeEditorController : MonoBehaviour
         return layout;
     }
 
+    /// <summary>循环守卫注入的调用串：全局限定名，玩家自己声明了同名符号也不会歧义。</summary>
+    private const string LoopGuardCall = "global::LoopGuard.Tick(); ";
+
+    /// <summary>
+    /// 循环守卫注入（编译前的源码级重写）。
+    /// 项目当前编译链路（编辑器 CSharpCodeProvider / 打包版 PortableCSharpCompiler）都只吃纯文本源码、
+    /// 不持有 Roslyn 语法树，所以这里用「可靠的文本级注入」而不是 SyntaxTree 重写：
+    /// 用与死循环静态体检同一套词法工具（MaskLiteralsAndComments / MatchBracket / IsDoWhileTail）
+    /// 精确定位循环体起点，再插入调用。
+    /// 覆盖范围：
+    ///   · while (...) / for (...) / foreach (...) / do —— 四种循环体；
+    ///   · 花括号体：直接插在 { 之后（只多一条语句，作用域不变）；
+    ///   · 单语句体 / 空语句体：先补一对花括号再插，语义与原写法完全一致（块内仍只有那一句）；
+    ///   · do { ... } while (...) 尾巴上的 while 是出口判定而非循环入口，用 IsDoWhileTail 跳过；
+    ///   · 字符串 / 字符字面量 / 注释里的 while(true) 已被 MaskLiteralsAndComments 抹平，不会误插；
+    ///   · 只做行内插入，绝不引入换行 —— 行数与原 BodyLines 完全一致，
+    ///     编译错误行号映射（templateLineToUser）与左侧行号列都不会错位；
+    ///     万一插入后行数变了，直接放弃注入（宁可不守，也不破坏行号）。
+    /// 注入后的 Tick() 由 LoopGuard 用 Stopwatch 量本帧耗时，超过预算抛 LoopGuardException，
+    /// 异常从用户代码冒出来即走既有 RE 链路（停 runner + 紫色 RE 窗口 + Debug.LogError）。
+    /// </summary>
+    private static List<string> InjectLoopGuards(List<string> bodyLines)
+    {
+        if (bodyLines == null || bodyLines.Count == 0)
+            return bodyLines;
+
+        StringBuilder join = new StringBuilder();
+        for (int i = 0; i < bodyLines.Count; i++)
+        {
+            if (i > 0) join.Append('\n');
+            join.Append(bodyLines[i]);
+        }
+        string text = join.ToString();
+        string scan = MaskLiteralsAndComments(text);
+        if (string.IsNullOrEmpty(scan))
+            return bodyLines;
+
+        List<int> insPos = new List<int>();
+        List<string> insTxt = new List<string>();
+
+        for (int i = 0; i < scan.Length; i++)
+        {
+            int bodyStart = -1;
+            if (IsWordAt(scan, i, "while"))
+            {
+                if (IsDoWhileTail(scan, i))
+                    continue;
+                int p = SkipSpaces(scan, i + 5);
+                if (p >= scan.Length || scan[p] != '(')
+                    continue;
+                int condEnd = MatchBracket(scan, p, '(', ')');
+                if (condEnd < 0)
+                    continue;
+                bodyStart = SkipSpaces(scan, condEnd + 1);
+            }
+            else if (IsWordAt(scan, i, "foreach"))
+            {
+                int p = SkipSpaces(scan, i + 7);
+                if (p >= scan.Length || scan[p] != '(')
+                    continue;
+                int condEnd = MatchBracket(scan, p, '(', ')');
+                if (condEnd < 0)
+                    continue;
+                bodyStart = SkipSpaces(scan, condEnd + 1);
+            }
+            else if (IsWordAt(scan, i, "for"))
+            {
+                int p = SkipSpaces(scan, i + 3);
+                if (p >= scan.Length || scan[p] != '(')
+                    continue;
+                int condEnd = MatchBracket(scan, p, '(', ')');
+                if (condEnd < 0)
+                    continue;
+                bodyStart = SkipSpaces(scan, condEnd + 1);
+            }
+            else if (IsWordAt(scan, i, "do"))
+            {
+                bodyStart = SkipSpaces(scan, i + 2);
+            }
+            else
+            {
+                continue;
+            }
+
+            if (bodyStart < 0 || bodyStart >= scan.Length)
+                continue;
+
+            // 花括号体：插在 { 后面，不改变任何作用域与语义
+            if (scan[bodyStart] == '{')
+            {
+                insPos.Add(bodyStart + 1);
+                insTxt.Add(" " + LoopGuardCall);
+                continue;
+            }
+
+            // 单语句体 / 空语句体（while (x);）：补一对花括号再插，块内仍是原来那一条语句
+            int stmtEnd = FindStatementEnd(scan, bodyStart);
+            if (stmtEnd <= bodyStart || stmtEnd > text.Length)
+                continue;
+            insPos.Add(bodyStart);
+            insTxt.Add("{ " + LoopGuardCall);
+            insPos.Add(stmtEnd);
+            insTxt.Add(" }");
+        }
+
+        if (insPos.Count == 0)
+            return bodyLines;
+
+        // 位置升序插入（同一位置按发现顺序，外层循环先于内层）
+        int[] order = new int[insPos.Count];
+        for (int i = 0; i < order.Length; i++) order[i] = i;
+        System.Array.Sort(order, new System.Comparison<int>((a, b) =>
+            insPos[a] != insPos[b] ? insPos[a].CompareTo(insPos[b]) : a.CompareTo(b)));
+
+        StringBuilder outSb = new StringBuilder(text.Length + insTxt.Count * 32);
+        int cursor = 0;
+        for (int k = 0; k < order.Length; k++)
+        {
+            int idx = order[k];
+            int pos = insPos[idx];
+            if (pos < cursor || pos > text.Length)
+                continue;
+            if (pos > cursor)
+                outSb.Append(text, cursor, pos - cursor);
+            outSb.Append(insTxt[idx]);
+            cursor = pos;
+        }
+        if (cursor < text.Length)
+            outSb.Append(text, cursor, text.Length - cursor);
+
+        string[] parts = outSb.ToString().Split('\n');
+        if (parts.Length != bodyLines.Count)
+            return bodyLines; // 保险：行数变了就放弃注入，绝不破坏行号映射
+
+        return new List<string>(parts);
+    }
+
     /// <summary>用模板包裹玩家代码：全局区字段拼到类体级别，其余语句留在 Run 方法体内；同时输出「模板行 → 玩家行」映射表。</summary>
     private static string WrapUserCode(UserCodeLayout layout, out string className, out int[] templateLineToUser)
     {
@@ -1788,14 +2356,20 @@ public class CodeEditorController : MonoBehaviour
         add("public class " + className, 0);
         add("{", 0);
         add("// ===== USER GLOBAL START ===== (GlobalCode block: hoisted to class-level fields, survives frames)", 0);
-        for (int i = 0; i < layout.FieldLines.Count; i++)
-            add(layout.FieldLines[i], layout.FieldUserLines[i]);
+        // 循环守卫注入（全局块）：字段区里可能有 lambda / 局部函数带着循环，同样插 Tick()。
+        // 注入只在行内发生，行数不变，映射与行号列不受影响。
+        List<string> guardedFieldLines = InjectLoopGuards(layout.FieldLines);
+        for (int i = 0; i < guardedFieldLines.Count; i++)
+            add(guardedFieldLines[i], layout.FieldUserLines[i]);
         add("// ===== USER GLOBAL END =====", 0);
         add("    public void Run(CodeTower tower)", 0);
         add("    {", 0);
         add("// ===== USER CODE START =====", 0);
-        for (int i = 0; i < layout.BodyLines.Count; i++)
-            add(layout.BodyLines[i], layout.BodyUserLines[i]);
+        // 循环守卫注入：在 Run 方法体内每个循环体开头插一句 global::LoopGuard.Tick()。
+        // 注入只在行内发生，行数与原 BodyLines 一一对应，行号映射与左侧行号列完全不受影响。
+        List<string> guardedBodyLines = InjectLoopGuards(layout.BodyLines);
+        for (int i = 0; i < guardedBodyLines.Count; i++)
+            add(guardedBodyLines[i], layout.BodyUserLines[i]);
         add("// ===== USER CODE END =====", 0);
         add("    }", 0);
         add("}", 0);
@@ -2189,8 +2763,8 @@ public class CodeEditorController : MonoBehaviour
             }
             else
             {
-                // 把切点后移到一个「空白行」的行尾：段边界落在空行上，
-                // 段尾那条禁写斜纹带就永远压在一行空行上，不会切断某行逻辑代码。
+                // 把切点后移到一个「空白行」的行尾：段边界落在空行上，不会切断某行逻辑代码，
+                // 拼回全文后也与原文逐字一致。
                 // 后移范围受单块硬上限 SegHardLimit 约束，找不到空行就保持原切点。
                 cut = AlignCutToBlankLine(code, cut, Mathf.Min(len - 1, start + SegHardLimit - 1));
             }
@@ -2203,9 +2777,8 @@ public class CodeEditorController : MonoBehaviour
     }
 
     /// <summary>
-    /// 把切点 cut（某个 '\n' 的下标）后移到最近一个「空白行」的行尾，使分段边界落在空行上：
-    /// 段尾那条禁写斜纹带因此永远压在一行空行上，既不会切断某行逻辑代码，
-    /// 也方便肉眼核对「斜纹带所在行 = 段尾空行」。
+    /// 把切点 cut（某个 '\n' 的下标）后移到最近一个「空白行」的行尾，使分段边界落在空行上，
+    /// 既不会切断某行逻辑代码，段边界的行号也更好核对。
     /// 只在 [cut+1, maxCut] 范围内搜索；找不到空行、或后移会超出单块硬上限时，原样返回 cut。
     /// </summary>
     private static int AlignCutToBlankLine(string code, int cut, int maxCut)
@@ -2257,18 +2830,6 @@ public class CodeEditorController : MonoBehaviour
                 seg.lineNumberText.gameObject.SetActive(false);
                 Destroy(seg.lineNumberText.gameObject);
             }
-            if (seg.stripeBar != null)
-            {
-                seg.stripeBar.gameObject.SetActive(false);
-                Destroy(seg.stripeBar.gameObject);
-                seg.stripeBar = null;
-            }
-        }
-        // 块数变化后斜纹带要重摆：新块 SetParent 到 codeRt 末尾会盖住旧条纹，故清空缓存让它重新定位并置顶
-        for (int i = 0; i < segments.Count; i++)
-        {
-            segments[i].stripeVisible = false;
-            segments[i].stripeLastTopY = float.NaN;
         }
         if (activeSegIndex >= segments.Count)
             activeSegIndex = Mathf.Max(0, segments.Count - 1);
@@ -2399,6 +2960,8 @@ public class CodeEditorController : MonoBehaviour
                 active.field.Select();
             }
             int local = Mathf.Clamp(caretGlobal - off, 0, active.text != null ? active.text.Length : 0);
+            // 中间块末位 '\n' 渲染出的空行不占位了：光标压回该块最后一行行尾，否则会落进被下一块盖住的一行。
+            local = ClampCaretInSegment(activeSegIndex, local);
             active.field.caretPosition = local;
             active.field.selectionAnchorPosition = local;
             active.field.selectionFocusPosition = local;
@@ -2487,7 +3050,8 @@ public class CodeEditorController : MonoBehaviour
         // 否则守卫会在同一帧的 LateUpdate 把刚做好的选区重新压成零长度选区。
         bool ctrlCombo = (Input.GetKey(KeyCode.LeftControl) || Input.GetKey(KeyCode.RightControl)) &&
             (Input.GetKeyDown(KeyCode.C) || Input.GetKeyDown(KeyCode.V) ||
-             Input.GetKeyDown(KeyCode.X) || Input.GetKeyDown(KeyCode.Z) || Input.GetKeyDown(KeyCode.Y));
+             Input.GetKeyDown(KeyCode.X) || Input.GetKeyDown(KeyCode.Z) || Input.GetKeyDown(KeyCode.Y) ||
+             Input.GetKeyDown(KeyCode.A));
         bool textEdited = false;
         if (clickCaretFixTextLen >= 0 && clickCaretFixSeg >= 0 && clickCaretFixSeg < segments.Count)
         {
@@ -2555,6 +3119,8 @@ public class CodeEditorController : MonoBehaviour
             return;
         int len = f.text != null ? f.text.Length : 0;
         int idx = Mathf.Clamp(clickCaretFixIdx, 0, len);
+        // 点到中间块末尾那个不占位的空行时，落点压回本块最后一行行尾（下一块首行由下一块自己接管）
+        idx = ClampCaretInSegment(clickCaretFixSeg, idx);
         activeSegIndex = clickCaretFixSeg;
         // 未聚焦也照写：uGUI 的 OnPointerDown 在「按下前没有焦点」时根本不设光标（hadFocusBefore 分支），
         // 光标会停留在旧值上；我们先把目标值写好，等它 ActivateInputFieldInternal 完成后读到的就是正确位置。
@@ -2808,6 +3374,103 @@ public class CodeEditorController : MonoBehaviour
         return fallback;
     }
 
+    /// <summary>块内上下内边距（与 BuildUI / CreateSegmentBlock 里的 8px 内缩一致）。</summary>
+    private const float SegmentInnerPad = 8f;
+
+    /// <summary>是否「中间块」（其后还有分块）。中间块要接缝、末块要留底内边距，两者口径不同。</summary>
+    private bool IsMiddleSegment(int index)
+    {
+        return segments.Count > 1 && index >= 0 && index < segments.Count - 1;
+    }
+
+    /// <summary>
+    /// 块顶内边距：首块 / 单块沿用 BuildUI 的 8px；首块之后的块取 0。
+    /// 中间块块高 = 可见行数 × 行高 + 8（只含一个 8px 内缩），下一块块顶正好落在上一块最后一行文字底，
+    /// 它再从 0 内缩起排首行 —— 上一块末行与下一块首行的间距恰好等于块内行距，接缝看不出来。
+    /// </summary>
+    private float SegmentTopPad(int index)
+    {
+        return (segments.Count > 1 && index > 0) ? 0f : SegmentInnerPad;
+    }
+
+    /// <summary>
+    /// 单块几何高（v6 定稿，块间零空隙）：
+    ///   中间块     = 可见行数 × 行高 + 顶内边距 8（段尾 '\n' 渲染出的那一行不再占高，由下一块首行接上）
+    ///   末块 / 单块 = 实际渲染行数 × 行高 + 上下内边距 16
+    /// 中间块去掉那一行是关键：留着它，两块之间就空出「整整一行 + 8px」，就是用户看到的多余空行。
+    /// 中间块也不再单独留底内边距：它的块底正好等于最后一行文字底，下一块块顶从这里起、文字再从 +8 开始，
+    /// 于是上一块末行与下一块首行之间恰好是一个行高 —— 与块内行距完全一致。
+    /// </summary>
+    private float SegmentGeomHeight(int index, int rawLines, bool endsWithNewline, float lineHeight)
+    {
+        int lines = Mathf.Max(1, rawLines);
+        if (IsMiddleSegment(index))
+        {
+            if (endsWithNewline)
+                lines = Mathf.Max(1, lines - 1);
+            return lines * lineHeight + SegmentInnerPad;
+        }
+        return lines * lineHeight + SegmentInnerPad * 2f;
+    }
+
+    /// <summary>把块的输入层 / 高亮层顶内边距设成 padTop（左右与底部内边距保持原样），块间接缝靠它对齐。</summary>
+    private void ApplySegmentTopPad(CodeSegment seg, float padTop)
+    {
+        if (seg == null)
+            return;
+        if (seg.inputText != null)
+        {
+            RectTransform rt = seg.inputText.rectTransform;
+            rt.offsetMax = new Vector2(rt.offsetMax.x, -padTop);
+        }
+        if (seg.highlightText != null)
+        {
+            RectTransform rt = seg.highlightText.rectTransform;
+            rt.offsetMax = new Vector2(rt.offsetMax.x, -padTop);
+        }
+    }
+
+    /// <summary>
+    /// 中间块末位那个 '\n' 渲染出的空行已经不占位（后面那块紧贴上来），
+    /// 因此块内光标一律压回 len-1（本块最后一行行尾），
+    /// 否则光标与被输入的字会落进被下一块背景盖住的那一行，看上去像「光标消失 / 打不进字」。
+    /// </summary>
+    private int ClampCaretInSegment(int index, int pos)
+    {
+        if (index < 0 || index >= segments.Count || !IsMiddleSegment(index))
+            return pos;
+        CodeSegment seg = segments[index];
+        string t = seg.field != null ? seg.field.text : (seg.text ?? string.Empty);
+        if (t.Length > 0 && t[t.Length - 1] == '\n' && pos > t.Length - 1)
+            return t.Length - 1;
+        return pos;
+    }
+
+    /// <summary>
+    /// 每帧把活动块光标钳回合法位置：中间块末位 '\n' 的空行不占位，光标若停在 len 就落进下一块盖住的区域，
+    /// 表现为「光标看不见 / 打字像没反应」。有选区时不动（避免把整选、拖选截断）。
+    /// </summary>
+    private void EnforceSegmentCaretClamp()
+    {
+        if (segments.Count < 2)
+            return;
+        InputField f = ActiveField;
+        if (f == null)
+            return;
+        int idx = IndexOfField(f);
+        if (idx < 0)
+            return;
+        int caret = f.caretPosition;
+        if (caret != f.selectionAnchorPosition || caret != f.selectionFocusPosition)
+            return;
+        int clamped = ClampCaretInSegment(idx, caret);
+        if (clamped == caret)
+            return;
+        f.caretPosition = clamped;
+        f.selectionAnchorPosition = clamped;
+        f.selectionFocusPosition = clamped;
+    }
+
     /// <summary>
     /// 取单个分块的真实内容高度（像素）：以高亮文本自己排版出的 preferredHeight 为准，取不到才退回
     /// 「行数 × 实测行高」。块间位置必须用这个高度累加——按「行数 × 常数」估高时只要估小一点点，
@@ -2926,19 +3589,18 @@ public class CodeEditorController : MonoBehaviour
             float preferred;
             float measured = MeasureSegmentHeight(seg, lines, lineHeight, out preferred);
             segPreferred[i] = preferred;
-            // 块高口径（v5 定稿，确定性、零累积误差）：
-            //   块高 = 块内「实际渲染行数 rawLines」× 行高 + 上下内边距 16
-            // 其中 rawLines 含段尾 '\n' 渲染出的那一行空行 —— 它正是斜纹带压住的禁写区。
-            // 为什么不用 preferredHeight：它随字体度量/富文本标签浮动，只要比真实排版估小一点，
-            // 上一块末尾几行就会压到下一块开头（表现就是「200 行末尾和 400 行开头叠在一起」）；
-            // 而「行数 × 实测行高」是无漂移的几何量，409 行也不会放大成几十行误差。
-            // 为什么额外 + 16：高亮层/输入层都有 8px 的上下内缩（offsetMax.y / offsetMin.y），
-            // 文字从块顶 +8 开始画，若块高只给 rawLines×行高，最后一行会顶出块底 8px，
-            // 溢出到下一块区域内形成「视觉重叠」。把内边距整段还给块高，块间才是真正零重叠。
-            float hardHeight = rawLines * lineHeight + 16f;
-            // 所有块（含内部块）一律取「几何高」与「实测高」的较大值：块高只允许偏大、绝不允许偏小。
-            // 偏大只是块底多出几像素同色留白（看不见），偏小就会让上一块末尾压到下一块开头。
-            segHeights[i] = Mathf.Max(measured, hardHeight);
+            // 块高口径（v6 定稿：块间零空隙、零重叠）：
+            //   中间块     = 可见行数（rawLines 去掉段尾 '\n' 渲染出的那一行）× 行高 + 顶内缩 8
+            //   末块 / 单块 = 实际渲染行数 rawLines × 行高 + 上下内边距 16
+            // 中间块为何不算段尾那一行：那一行是「段尾换行符渲染出的空行」，位置本来就是下一块首行的行前空隙，
+            // 再给它留高，块与块之间就白白空出「一整行 + 16px 内边距」—— 就是用户看到的那一行多余空白。
+            // 去掉后，本块块底正好压在最后一行文字底上；下一块块顶从这里起，行首内缩由 SegmentTopPad 置 0，
+            // 于是上一块末行与下一块首行的间距恰好等于块内行距，肉眼无接缝。
+            float hardHeight = SegmentGeomHeight(i, rawLines, endsWithNewline, lineHeight);
+            // 中间块的块高必须严格等于几何高：实测 preferredHeight 里含着段尾那一行与 16px 内边距，
+            // 取 max 会再把下一块整体下推一行、缝隙又回来。
+            // 末块 / 单块仍取 max(实测高, 几何高)：块高只允许偏大、绝不允许偏小，偏小才会压到下一块。
+            segHeights[i] = IsMiddleSegment(i) ? hardHeight : Mathf.Max(measured, hardHeight);
             contentSum += segHeights[i];
         }
         float viewH = codeViewportRt != null ? codeViewportRt.rect.height : 0f;
@@ -2956,6 +3618,10 @@ public class CodeEditorController : MonoBehaviour
 
             if (multi)
             {
+                // 首块保留 8px 顶内缩；其后的块顶内缩置 0 —— 它的块顶正好落在上一块最后一行文字底，
+                // 从 0 起排首行，上一块末行与它的首行间距就正好等于块内行距（接缝处不再多出空行）。
+                float padTop = SegmentTopPad(i);
+                ApplySegmentTopPad(seg, padTop);
                 if (seg.rt != null)
                 {
                     seg.rt.anchoredPosition = new Vector2(0f, -cumY);
@@ -2973,9 +3639,11 @@ public class CodeEditorController : MonoBehaviour
                     lnRt.anchorMin = new Vector2(0f, 1f);
                     lnRt.anchorMax = new Vector2(1f, 1f);
                     lnRt.pivot = new Vector2(0.5f, 1f);
-                    // 行号首行顶 y = -(块顶 + 6)，与代码文字顶 y = -(块顶 + 8) 保持原有 2px 视觉差
-                    lnRt.offsetMin = new Vector2(4f, -(cumY + 6f + segH + 4f));
-                    lnRt.offsetMax = new Vector2(-8f, -(cumY + 6f));
+                    // 行号首行顶 = 代码文字顶再上 2px。文字顶随块顶内缩走（首块 -8、其后 -0），
+                    // 行号跟着一起走，接缝两侧的行号与代码才不会错开半行。
+                    float lnTop = cumY + padTop - 2f;
+                    lnRt.offsetMin = new Vector2(4f, -(lnTop + segH + 4f));
+                    lnRt.offsetMax = new Vector2(-8f, -lnTop);
                 }
             }
             else if (seg.lineNumberText != null)
@@ -2989,43 +3657,7 @@ public class CodeEditorController : MonoBehaviour
                 lnRt.offsetMax = new Vector2(-8f, -6f);
             }
 
-            if (multi)
-            {
-                // 斜纹带 = 本块段尾那一行空行的位置，用「行数 × 行高」直接定位，不走任何估高。
-                // 上一版用 cumY + segH - lineHeight 反推块底再往上取一行，一旦 segH 被 preferredHeight
-                // 撑大，带子就会离开空行、跑到块内别的代码行上（表现为"某行的空行虚线跑到了别的行"）。
-                // 现在块高本身已是「行数×行高 + 一行」，空行顶 = 块顶 + padTop + 行数×行高，
-                // 带子从空行顶往下铺满（顶部让出 padTop，避免压住上一行代码的下缘）。
-                float padLeft = 12f;
-                float padTop = 8f;
-                if (seg.highlightText != null)
-                {
-                    padLeft = Mathf.Max(0f, seg.highlightText.rectTransform.offsetMin.x);
-                    padTop = Mathf.Max(0f, -seg.highlightText.rectTransform.offsetMax.y);
-                }
-                bool hasTailBlank = i < segments.Count - 1;   // 只有内部段（非最后一块）才有段尾空档
-                // 段尾空档定位置的两个基准，取更靠下的那个：
-                //  ① 按行数推：块顶 + 顶部内边距 + 文本行数 × 行高（文本真正结束的位置）；
-                //  ② 按块底推：块底让出底部内边距后往上一整行（块高 = 实际渲染行数×行高+16，最后一行就是那段空行）。
-                // 只用 ① 时，若 lineCount 把段尾换行符也算成一行，基准会直接落在块底，算出的空档高度为 0；
-                // 只用 ② 时，若块高被 preferredHeight 撑大，带子会跑到块底的空白里、离开代码行。
-                // 两个基准取 Max 既能贴住真实文本结束处，也保证只要块尾还有一行，带子就一定画得出来。
-                float blockBottom = cumY + segH - padTop;
-                float blankTopByText = cumY + seg.lineCount * lineHeight + padTop;
-                float blankTopByTail = blockBottom - lineHeight;
-                float blankTop = Mathf.Max(blankTopByText, blankTopByTail);
-                float tailRoom = blockBottom - blankTop;                    // 块底还剩多少高度画带子
-                float stripeH = Mathf.Clamp(tailRoom, Mathf.Min(lineHeight * 0.5f, 3f), lineHeight);
-                float stripeW = Mathf.Max(codeRt != null ? codeRt.sizeDelta.x : 0f, codeContentWidth) - padLeft * 2f;
-                if (!hasTailBlank || stripeW <= 1f)
-                    HideSegmentStripe(seg);   // 最后一块没有段尾空档；宽度不够也不画
-                else
-                    UpdateSegmentStripe(seg, i, blankTop, stripeH, stripeW, padLeft);
-            }
-            else
-            {
-                HideSegmentStripe(seg);
-            }
+            // 段尾不再画「禁写」斜纹带：分段拼接处直接连着显示，不再多出那条斜线提示行。
 
             cumY += segH;
             cumLines += seg.lineCount;
@@ -3036,7 +3668,7 @@ public class CodeEditorController : MonoBehaviour
 
     /// <summary>
     /// 分段布局诊断：仅当各块行数组合发生变化时打印一次（打字过程不会刷屏）。
-    /// 用来核对「块高 / 实测行高 / 行数」三者是否自洽——斜纹带位置异常时看这份日志最快。
+    /// 用来核对「块高 / 实测行高 / 行数」三者是否自洽——分段显示错位时看这份日志最快。
     /// </summary>
     private void LogSegmentLayoutDiag(List<CodeSegment> segs, int[] rawLines, float[] preferred, float[] heights, float lineHeight)
     {
@@ -3057,7 +3689,10 @@ public class CodeEditorController : MonoBehaviour
         for (int i = 0; i < segs.Count; i++)
         {
             float h = heights[i];
-            float need = segs[i].lineCount * lineHeight + 16f;
+            // 与 LayoutSegments / SyncContentHeight 同口径：中间块 = 可见行数 × 行高 + 8；末块 = 行数 × 行高 + 16
+            float need = IsMiddleSegment(i)
+                ? SegmentGeomHeight(i, rawLines[i], true, lineHeight)
+                : Mathf.Max(segs[i].lineCount, rawLines[i]) * lineHeight + SegmentInnerPad * 2f;
             sb.Append("\n  块").Append(i)
               .Append(" 块顶=").Append(cumTop.ToString("F1"))
               .Append(" 首行号=").Append(segs[i].startLine + 1)
@@ -3073,111 +3708,6 @@ public class CodeEditorController : MonoBehaviour
             cumTop += h;
         }
         Debug.Log(sb.ToString());
-    }
-
-    /// <summary>
-    /// 刷新某分块块尾的「禁写」斜纹带：topY 为真实代码行结束处（块顶下方 lineCount 行），height 为多出的空档高度。
-    /// 值未变化时不重设 rect / 不变更渲染顺序，避免每帧触发 Canvas 重建。
-    /// </summary>
-    private void UpdateSegmentStripe(CodeSegment seg, int index, float topY, float height, float width, float leftPad)
-    {
-        if (seg == null)
-            return;
-        if (height <= 2f || width <= 2f)
-        {
-            HideSegmentStripe(seg);
-            return;
-        }
-        if (seg.stripeBar == null)
-            EnsureStripeBar(seg, index);
-        if (seg.stripeBar == null)
-            return;
-
-        RectTransform rt = seg.stripeBar.rectTransform;
-        if (!seg.stripeBar.gameObject.activeSelf)
-            seg.stripeBar.gameObject.SetActive(true);
-
-        bool changed = !seg.stripeVisible
-                       || !Mathf.Approximately(seg.stripeLastTopY, topY)
-                       || !Mathf.Approximately(seg.stripeLastH, height)
-                       || !Mathf.Approximately(seg.stripeLastW, width)
-                       || !Mathf.Approximately(seg.stripeLastLeft, leftPad);
-        if (!changed)
-            return;
-
-        rt.anchoredPosition = new Vector2(leftPad, -topY);
-        rt.sizeDelta = new Vector2(width, height);
-        // uvRect 按实际像素 1:1 平铺，斜线粗细不随带宽拉伸而变形
-        seg.stripeBar.uvRect = new Rect(0f, 0f, width / StripeTexSize, height / StripeTexSize);
-        seg.stripeLastTopY = topY;
-        seg.stripeLastH = height;
-        seg.stripeLastW = width;
-        seg.stripeLastLeft = leftPad;
-        seg.stripeVisible = true;
-        // 斜纹带必须画在所属分块之上（分块是不透明的 CodeBg Image，后渲染会遮住条纹）
-        rt.SetAsLastSibling();
-    }
-
-    /// <summary>隐藏某分块的斜纹带（未分段 / 无空档 / 块被销毁时）。</summary>
-    private void HideSegmentStripe(CodeSegment seg)
-    {
-        if (seg == null || seg.stripeBar == null)
-            return;
-        seg.stripeVisible = false;
-        seg.stripeLastTopY = float.NaN;
-        if (seg.stripeBar.gameObject.activeSelf)
-            seg.stripeBar.gameObject.SetActive(false);
-    }
-
-    /// <summary>按需为分块创建斜纹带节点（RawImage + 运行时生成的 Repeat 斜线纹理）。</summary>
-    private void EnsureStripeBar(CodeSegment seg, int index)
-    {
-        if (seg == null || codeRt == null || seg.stripeBar != null)
-            return;
-        RectTransform rt = CreateRect("SegmentStripe" + index, codeRt, new Vector2(0f, 1f), Vector2.zero, new Vector2(codeRt.sizeDelta.x, GetLineHeight()), new Vector2(0f, 1f));
-        rt.anchorMin = new Vector2(0f, 1f);
-        rt.anchorMax = new Vector2(0f, 1f);
-        rt.pivot = new Vector2(0f, 1f);
-        rt.anchoredPosition = Vector2.zero;
-
-        RawImage raw = rt.gameObject.AddComponent<RawImage>();
-        if (segmentStripeTex == null)
-            segmentStripeTex = CreateDiagonalStripeTexture(StripeTexSize, 2);
-        raw.texture = segmentStripeTex;
-        raw.color = UITheme.WithAlpha(UITheme.Accent, SegmentStripeAlpha);
-        raw.raycastTarget = false;   // 纯视觉标记，不抢分块的点击聚焦
-        raw.uvRect = new Rect(0f, 0f, rt.sizeDelta.x / StripeTexSize, rt.sizeDelta.y / StripeTexSize);
-
-        seg.stripeBar = raw;
-        seg.stripeVisible = false;
-        seg.stripeLastTopY = float.NaN;
-        seg.stripeLastH = -1f;
-        seg.stripeLastW = -1f;
-        seg.stripeLastLeft = -1f;
-    }
-
-    /// <summary>生成 45° 斜线平铺纹理（白色斜线 + 透明底）；染色交给 RawImage.color（主题色）。</summary>
-    private static Texture2D CreateDiagonalStripeTexture(int size, int thickness)
-    {
-        if (size < 4)
-            size = 4;
-        if (thickness < 1)
-            thickness = 1;
-        Texture2D tex = new Texture2D(size, size, TextureFormat.RGBA32, false);
-        tex.wrapMode = TextureWrapMode.Repeat;
-        tex.filterMode = FilterMode.Point;
-        tex.hideFlags = HideFlags.HideAndDontSave;
-        Color32 clear = new Color32(255, 255, 255, 0);
-        Color32 line = new Color32(255, 255, 255, 255);
-        Color32[] px = new Color32[size * size];
-        for (int y = 0; y < size; y++)
-        {
-            for (int x = 0; x < size; x++)
-                px[y * size + x] = ((x + y) % size) < thickness ? line : clear;
-        }
-        tex.SetPixels32(px);
-        tex.Apply();
-        return tex;
     }
 
     /// <summary>所有分块的输入层 / 高亮层 / 行号层统一应用当前字号。</summary>
@@ -3277,12 +3807,6 @@ public class CodeEditorController : MonoBehaviour
         public int lineCount = 1;
         public float lineHeight;
         public float topY;                // 该块块顶相对内容顶的下移量（LayoutSegments 摆放时记录，供行 y 精确换算）
-        public RawImage stripeBar;        // 块尾「禁写」斜纹带（分段拼接多出的那一行，主题色斜线填充）
-        public bool stripeVisible;
-        public float stripeLastTopY = float.NaN;
-        public float stripeLastH = -1f;
-        public float stripeLastW = -1f;
-        public float stripeLastLeft = -1f;   // 斜纹带左侧内缩（与代码文字左内边距 12px 对齐）
     }
 
     // ---------------- 视图刷新 ----------------
@@ -3548,9 +4072,12 @@ public class CodeEditorController : MonoBehaviour
             int rawLines = Mathf.Max(1, Mathf.Max(countLines, MeasureRenderedLines(s.highlightText, t)));
             int n = s.lineCount > 0 ? s.lineCount : countLines;
             totalLinesAll += n;
-            float hardHeight = rawLines * lineHeight + 16f;
+            bool endsWithNewline = t.Length > 0 && t[t.Length - 1] == '\n';
+            float hardHeight = SegmentGeomHeight(i, rawLines, endsWithNewline, lineHeight);
             if (segments.Count > 1)
-                sumH += Mathf.Max(MeasureSegmentHeight(s, n, lineHeight, out _), hardHeight);
+                sumH += IsMiddleSegment(i)
+                    ? hardHeight
+                    : Mathf.Max(MeasureSegmentHeight(s, n, lineHeight, out _), hardHeight);
             else
                 sumH += Mathf.Max(MeasureSegmentHeight(s, n, lineHeight, out _), n * lineHeight);
         }
@@ -3786,7 +4313,7 @@ public class CodeEditorController : MonoBehaviour
         if (errorSplitGripImg != null)
             errorSplitGripImg.color = Color.Lerp(UITheme.WithAlpha(errorColor, 0.85f),
                 UITheme.WithAlpha(Color.Lerp(errorColor, Color.white, 0.45f), 1f), errorSplitHoverT);
-        // 红线上方那 6px 归属区跟着整条一起亮：只提透明度，颜色仍是淡红，不会变成实线
+        // 红线上方那 6px 归属区跟着整条一起亮，常态仍是薄薄一层淡红
         if (errorSplitTopPadImg != null)
             errorSplitTopPadImg.color = Color.Lerp(UITheme.WithAlpha(errorColor, ErrorSplitTopPadAlpha),
                 UITheme.WithAlpha(Color.Lerp(errorColor, Color.white, 0.45f), ErrorSplitTopPadHoverAlpha), errorSplitHoverT);
@@ -3796,7 +4323,7 @@ public class CodeEditorController : MonoBehaviour
         if (reSplitGripImg != null)
             reSplitGripImg.color = Color.Lerp(UITheme.WithAlpha(UITheme.Purple, 0.85f),
                 UITheme.WithAlpha(Color.Lerp(UITheme.Purple, Color.white, 0.45f), 1f), reSplitHoverT);
-        // 线上方那 6px 归属区跟着整条一起亮：只有透明度的提亮，颜色仍是淡紫，不会变成实线
+        // 线上方那 6px 归属区跟着整条一起亮，常态仍是薄薄一层淡紫
         if (reSplitTopPadImg != null)
             reSplitTopPadImg.color = Color.Lerp(UITheme.WithAlpha(UITheme.Purple, ReSplitTopPadAlpha),
                 UITheme.WithAlpha(Color.Lerp(UITheme.Purple, Color.white, 0.45f), ReSplitTopPadHoverAlpha), reSplitHoverT);
@@ -3942,7 +4469,9 @@ public class CodeEditorController : MonoBehaviour
         float rowHeight = lineHeight;
         float viewH = codeViewportRt.rect.height;
         float blockTop = segments[segIdx].topY;
-        float rowTop = -(blockTop + 8f + rowOffset);
+        // 块顶内缩按块取：首块 8px，其后的块 0（块顶即文字顶）。写死 8f 会让接缝后的块行 y 偏 8px，
+        // 滚动跟随 / 跳行定位就会差出小半行。
+        float rowTop = -(blockTop + SegmentTopPad(segIdx) + rowOffset);
         float rowBottom = rowTop - rowHeight;
         float scrollY = codeRt.anchoredPosition.y;
         float scrollYBeforeFollow = scrollY;   // 大跳保护基准：本帧跟随前的真实滚动位置
@@ -3983,6 +4512,264 @@ public class CodeEditorController : MonoBehaviour
         ApplyScrollY(scrollY);
     }
 
+    // ---------------- 撤销 / 重做后的光标与视口落点 ----------------
+
+    /// <summary>
+    /// 求两次文本的改动区间：changeStart = 公共前缀长度（首个不同字符），
+    /// changeEnd =「尾部公共后缀」之前的末位 +1（两个下标都基于 afterText）。
+    /// 撤销时光标落到 changeStart（被撤销文字所在处），重做时落到 changeEnd（重新写入文字的末尾）。
+    /// </summary>
+    private static void HistoryChangedRange(string beforeText, string afterText, out int changeStart, out int changeEnd)
+    {
+        beforeText = beforeText ?? string.Empty;
+        afterText = afterText ?? string.Empty;
+        int minLen = Mathf.Min(beforeText.Length, afterText.Length);
+        int prefix = 0;
+        while (prefix < minLen && beforeText[prefix] == afterText[prefix])
+            prefix++;
+        int suffix = 0;
+        while (suffix < minLen - prefix &&
+               beforeText[beforeText.Length - 1 - suffix] == afterText[afterText.Length - 1 - suffix])
+            suffix++;
+        changeStart = prefix;
+        changeEnd = afterText.Length - suffix;
+        if (changeEnd < changeStart)
+            changeEnd = changeStart;
+    }
+
+    /// <summary>全文下标 → 全局行号（按 '\n' 计数，0 起）。</summary>
+    private static int GlobalLineOfPosition(string text, int pos)
+    {
+        if (string.IsNullOrEmpty(text) || pos <= 0)
+            return 0;
+        if (pos > text.Length)
+            pos = text.Length;
+        int line = 0;
+        for (int i = 0; i < pos; i++)
+        {
+            if (text[i] == '\n')
+                line++;
+        }
+        return line;
+    }
+
+    /// <summary>
+    /// 全局行号 → 内容层行顶 y（codeRt 局部坐标，向下为负）。口径与 UpdateScrollToCaret 同源：
+    /// 块顶 topY + 该块顶内缩 + 块内行号 × 行高。跨块定位靠 startLine 累加，绝不拿全局行号乘行高。
+    /// </summary>
+    private float GlobalLineTopY(int globalLine)
+    {
+        if (segments.Count == 0 || inputField == null)
+            return 0f;
+        if (globalLine < 0)
+            globalLine = 0;
+        int idx = 0;
+        for (int i = 0; i < segments.Count; i++)
+        {
+            if (segments[i].startLine <= globalLine)
+                idx = i;
+            else
+                break;
+        }
+        CodeSegment seg = segments[idx];
+        int local = globalLine - seg.startLine;
+        int maxLocal = seg.lineCount > 1 ? seg.lineCount - 1 : 0;
+        if (local > maxLocal)
+            local = maxLocal;
+        if (local < 0)
+            local = 0;
+        return -(seg.topY + SegmentTopPad(idx) + local * GetLineHeight());
+    }
+
+    /// <summary>该全局行是否完整落在当前可视区域内（= 撤销 / 重做后视口可以原地不动）。</summary>
+    private bool IsGlobalLineVisible(int globalLine)
+    {
+        if (codeRt == null || codeViewportRt == null)
+            return false;
+        float lineHeight = GetLineHeight();
+        if (lineHeight <= 0f)
+            return false;
+        float scrollY = codeRt.anchoredPosition.y;
+        float rowTop = GlobalLineTopY(globalLine);
+        float vTop = scrollY + rowTop;
+        float vBottom = vTop - lineHeight;
+        float viewH = codeViewportRt.rect.height;
+        const float edgeTolerance = 1f; // 1px 容差：行恰好贴视口边时仍算可见，不为半像素差挪视图
+        return vTop <= edgeTolerance && vBottom >= -viewH - edgeTolerance;
+    }
+
+    /// <summary>把某全局行以最小幅度滚进视口：在上方就贴视口顶，在下方就贴视口底，已在视口内不动。</summary>
+    private void ScrollToGlobalLine(int globalLine)
+    {
+        if (codeRt == null || codeViewportRt == null)
+            return;
+        float lineHeight = GetLineHeight();
+        float rowTop = GlobalLineTopY(globalLine);
+        float rowBottom = rowTop - lineHeight;
+        float viewH = codeViewportRt.rect.height;
+        float scrollY = codeRt.anchoredPosition.y;
+        if (scrollY + rowTop > 0f)
+            scrollY = -rowTop;                        // 行在视口上方：行顶对齐视口顶
+        else if (scrollY + rowBottom < -viewH)
+            scrollY = -viewH - rowBottom;             // 行在视口下方：行底对齐视口底
+        scrollY = Mathf.Clamp(scrollY, 0f, GetScrollMaxY());
+        ApplyScrollY(scrollY);
+        UpdateScrollBars();
+    }
+
+    /// <summary>
+    /// 把「全文全局下标」落到对应分块：切活动块并写块内 caret / 选区。
+    /// 撤销 / 重做后输入框往往还没真正拿回焦点，单靠 SetFullCode 写的 caret 会被内部重置成 0 或旧值，
+    /// 必须激活之后再补一次，光标才真正停在解析出来的位置上。
+    /// </summary>
+    private void SetGlobalCaret(int globalPos)
+    {
+        if (segments.Count == 0)
+            return;
+        string full = GetFullCode();
+        globalPos = Mathf.Clamp(globalPos, 0, full.Length);
+        int off = 0;
+        for (int i = 0; i < segments.Count; i++)
+        {
+            InputField f = segments[i].field;
+            if (f == null)
+                continue;
+            int len = f.text != null ? f.text.Length : 0;
+            if (globalPos <= off + len || i == segments.Count - 1)
+            {
+                activeSegIndex = i;
+                if (IsOpen && !f.isFocused)
+                {
+                    f.ActivateInputField();
+                    f.Select();
+                }
+                int local = Mathf.Clamp(globalPos - off, 0, len);
+                local = ClampCaretInSegment(i, local);
+                f.caretPosition = local;
+                f.selectionAnchorPosition = local;
+                f.selectionFocusPosition = local;
+                return;
+            }
+            off += len;
+        }
+    }
+
+    /// <summary>
+    /// 登记一次「撤销 / 重做后把选区折成单点光标」的待办：激活前先落光标只是第一步，
+    /// 真正见分晓要等 InputField 自己聚焦完（那一步会自动 SelectAll 整块文本）。
+    /// </summary>
+    private void RequestCaretCollapse(int globalPos)
+    {
+        historyCaretCollapsePos = Mathf.Max(0, globalPos);
+        historyCaretCollapseUntil = Time.unscaledTime + HistoryCaretCollapseSeconds;
+    }
+
+    /// <summary>
+    /// 逐帧核对活动块的选区：只要还挂着「整块全选」的样子（锚点 0 / 焦点 len，正是 InputField 聚焦时
+    /// SelectAll 的特征），就折回单点光标（锚点 = 焦点 = 目标位置），折好后由下一帧的核对收手。
+    /// 玩家一旦自己动手（按鼠标、拖选、点别处）立刻放弃待办，绝不与玩家抢选区。
+    /// </summary>
+    private void TickHistoryCaretCollapse()
+    {
+        if (historyCaretCollapsePos < 0)
+            return;
+        if (Time.unscaledTime > historyCaretCollapseUntil)
+        {
+            historyCaretCollapsePos = -1;
+            return;
+        }
+        // 正处在 Ctrl+A 全选保持窗口内：这是玩家自己显式全选，绝不能折叠
+        if (Time.unscaledTime <= selectAllHoldUntil)
+        {
+            historyCaretCollapsePos = -1;
+            return;
+        }
+        // 鼠标有动作＝玩家在选文本（拖选 / 双击选词 / 点别处），待办立即作废
+        if (Input.GetMouseButton(0) || Input.GetMouseButtonDown(0) || Input.GetMouseButtonUp(0))
+        {
+            historyCaretCollapsePos = -1;
+            return;
+        }
+        InputField f = ActiveField;
+        if (f == null || !f.isFocused || f.text == null)
+            return; // 还没真正聚焦：再等（SelectAll 只会在聚焦那一步之后才发生）
+        int len = f.text.Length;
+        int caret = Mathf.Clamp(f.caretPosition, 0, len);
+        int anchor = Mathf.Clamp(f.selectionAnchorPosition, 0, len);
+        int focus = Mathf.Clamp(f.selectionFocusPosition, 0, len);
+        if (caret == anchor && anchor == focus)
+        {
+            historyCaretCollapsePos = -1; // 已经是单点光标，待办完成
+            return;
+        }
+        // 只处理「整块全选」这一种形态：别的选区是玩家自己的选择（或拖选中），一律不插手
+        if (len <= 0 || anchor != 0 || focus != len)
+        {
+            historyCaretCollapsePos = -1;
+            return;
+        }
+        SetGlobalCaret(historyCaretCollapsePos); // 写回 caret / anchor / focus = 目标位置
+        // 折叠会让全局光标位置变化，基准必须同步：否则下一帧会被当成「玩家移动了光标」再自动跟随一次，视图跟着跳
+        InputField settled = ActiveField;
+        lastCaretPos = GlobalCaretPosition();
+        lastCaretPosInSeg = settled != null ? Mathf.Clamp(settled.caretPosition, 0, settled.text.Length) : -1;
+        lastCaretSegIndex = settled != null ? IndexOfField(settled) : -1;
+        RefreshCursorStatus();
+        // 待办不在这里清：若这一步又激活了别的分块，那一块聚焦时还会 SelectAll 一次，交给下一帧核对兜住
+    }
+
+    /// <summary>
+    /// 撤销 / 重做的统一落地：换全文 → 光标落到解析出来的改动位置 → 视口决策。
+    /// 决策口径：改动所在行若本来就完整落在视口内，视口一格都不动（走冻结跟随，原样还原滚动位置）；
+    /// 只有改动行超出视口时才最小幅度滚到那一行——绝不无条件跳回文档开头。
+    /// </summary>
+    private void RestoreHistoryText(string beforeText, string historyText, bool isUndo)
+    {
+        historyText = historyText ?? string.Empty;
+        int changeStart, changeEnd;
+        HistoryChangedRange(beforeText, historyText, out changeStart, out changeEnd);
+        int caretTarget = Mathf.Clamp(isUndo ? changeStart : changeEnd, 0, historyText.Length);
+        // 视口判定必须在换文本之前做：此刻 segments 的 topY / startLine 还是用户正看着的这套排版，
+        // 而改动行以上的行在新旧文本里位置完全一致，所以「改动行的 y」可以照旧算。
+        int targetLine = GlobalLineOfPosition(historyText, caretTarget);
+        float scrollYBefore = codeRt != null ? codeRt.anchoredPosition.y : 0f;
+        bool caretInView = IsGlobalLineVisible(targetLine);
+        // 视口内：沿用冻结跟随这条路，RefreshCodeView 会把滚动位置原样还原；
+        // 视口外：不冻结，交给末尾的强制定位把改动行拉进视口。
+        suppressScrollFollowOnce = caretInView;
+        if (caretInView)
+            scrollFollowSuppressUntil = Time.unscaledTime + 0.35f;
+        SetFullCode(historyText, caretTarget); // 全文写回（内部按需重新分段并把光标定位到 caretTarget）
+        InputField target = ActiveField;
+        if (target != null)
+        {
+            target.ActivateInputField();
+            target.Select();
+        }
+        SetGlobalCaret(caretTarget); // 激活后再落一次光标：重新聚焦会把 caret 重置成 0 或旧值
+        // 上面这次落光标不足以定案：InputField 的聚焦是延迟生效的，聚焦那一步会自己 SelectAll 整块文本，
+        // 把选区重新拉成 0..len（视觉上就是整篇高亮）。登记待办，等激活真正发生后再折成单点光标。
+        RequestCaretCollapse(caretTarget);
+        suppressScrollFollowOnce = caretInView;
+        RefreshCodeView();
+        if (caretInView)
+        {
+            // 视口内：严格保持改动前的滚动位置（只受新的滚动上限约束），不让任何跟随插手
+            ApplyScrollY(Mathf.Clamp(scrollYBefore, 0f, GetScrollMaxY()));
+            UpdateScrollBars();
+        }
+        else
+        {
+            // 视口外：只做一次最小幅度定位，把改动行滚进视口（重排后的新排版口径）
+            ScrollToGlobalLine(GlobalLineOfPosition(GetFullCode(), caretTarget));
+        }
+        // 与落定后的 caret 对齐基准：否则下一帧 Update 会把这次落光标当成用户移动光标再跟随一次
+        InputField settled = ActiveField;
+        lastCaretPos = GlobalCaretPosition();
+        lastCaretPosInSeg = settled != null ? Mathf.Clamp(settled.caretPosition, 0, settled.text.Length) : -1;
+        lastCaretSegIndex = settled != null ? IndexOfField(settled) : -1;
+    }
+
     /// <summary>记录一次文本变化前的快照（onValueChanged 触发；SetTextWithoutNotify 不触发，需手动同步）。</summary>
     private void RecordSnapshotForUndo()
     {
@@ -3991,11 +4778,155 @@ public class CodeEditorController : MonoBehaviour
         string t = GetFullCode();   // 全文（多分块时自动拼接）
         if (t == lastCommittedText)
             return;
-        undoList.Add(lastCommittedText);
-        if (undoList.Count > MaxUndoSteps)
-            undoList.RemoveAt(0);
+
+        // 智能分组：同类型的连续编辑合并成一个撤销块，Ctrl+Z 一次退掉整块。
+        // 粘三类改动都参与合并：连续打字（Typing）、连续粘贴（Paste）、连续大段改写（Bulk）——
+        // 「Ctrl+V 好几次之后按一次 Ctrl+Z」因此整体退回，而不是一次只退一次粘贴。
+        // 分组在三种时机断开：间隔超过 UndoCoalesceSeconds（手停下来）、组跨度超过
+        // UndoGroupMaxSpanSeconds（防止一直打字合成一个无限大的块）、撤销/重做之后（ResetUndoGrouping）。
+        float now = Time.unscaledTime;
+        UndoEditKind kind = ClassifyUndoKind(t, now);
+        float maxSpan = kind == UndoEditKind.Typing ? UndoGroupMaxSpanTypingSeconds : UndoGroupMaxSpanSeconds;
+        bool coalesce = kind == lastUndoKind &&
+                        (now - lastUndoKindTime) <= UndoCoalesceSeconds &&
+                        (now - undoGroupStartTime) <= maxSpan;
+
+        if (!coalesce)
+        {
+            undoList.Add(lastCommittedText);
+            if (undoList.Count > MaxUndoSteps)
+                undoList.RemoveAt(0);
+            undoGroupStartTime = now;   // 新组从此刻起算，防止「一直打字」无限合组
+        }
+
+        lastUndoKind = kind;
+        lastUndoKindTime = now;
         lastCommittedText = t;
         redoList.Clear();
+
+        // 编辑即标脏：下一次节流检查（≤2 秒）就会落盘，判负强关时也会立即写一次
+        nextPersistCheckTime = Mathf.Min(nextPersistCheckTime, now);
+    }
+
+    /// <summary>
+    /// 给这次文本变化归类（决定是否并入上一个撤销块）：
+    ///   · 命中粘贴意图窗口 → Paste；
+    ///   · 长度变化 ≥2 个字符或长度不变（区间替换 / 输入法替换）→ Bulk（大改动，独立成块）；
+    ///   · 单字符增删 → Typing。
+    /// </summary>
+    private UndoEditKind ClassifyUndoKind(string current, float now)
+    {
+        if (now <= pasteIntentUntil)
+            return UndoEditKind.Paste;
+
+        int prevLen = lastCommittedText != null ? lastCommittedText.Length : 0;
+        int curLen = current != null ? current.Length : 0;
+        int delta = curLen - prevLen;
+        if (delta >= 2 || delta <= -2)
+            return UndoEditKind.Bulk;
+        if (delta == 1 || delta == -1)
+            return UndoEditKind.Typing;
+        return UndoEditKind.Bulk;
+    }
+
+    /// <summary>
+    /// 粘贴意图登记：编辑器聚焦时按下 Ctrl+V / Ctrl+X（或 Shift+Insert 粘贴），
+    /// 就把「接下来 UndoCoalesceSeconds 内的文本变化算作粘贴」标记打开。
+    /// 连续粘贴多次会不断续期，因此整段连续粘贴最终只占一个撤销块。
+    /// </summary>
+    private void DetectPasteIntent()
+    {
+        bool ctrl = Input.GetKey(KeyCode.LeftControl) || Input.GetKey(KeyCode.RightControl);
+        bool pasteKey = (ctrl && (Input.GetKeyDown(KeyCode.V) || Input.GetKeyDown(KeyCode.X))) ||
+                        (Input.GetKey(KeyCode.LeftShift) || Input.GetKey(KeyCode.RightShift)) &&
+                        Input.GetKeyDown(KeyCode.Insert);
+        if (pasteKey)
+            pasteIntentUntil = Time.unscaledTime + UndoCoalesceSeconds;
+    }
+
+    /// <summary>
+    /// 重置撤销分组：撤销 / 重做之后必须调用，避免「撤销完紧接着打字」被并进刚被撤销的那一组，
+    /// 造成下一次 Ctrl+Z 退不掉这次输入。
+    /// </summary>
+    private void ResetUndoGrouping()
+    {
+        lastUndoKind = UndoEditKind.None;
+        lastUndoKindTime = -1000f;
+        undoGroupStartTime = -1000f;
+        pasteIntentUntil = -1000f;
+    }
+
+    /// <summary>
+    /// Level 3 代码持久化（节流）：编辑器打开期间每 CodePersistIntervalSeconds 检查一次，
+    /// 内容有变化才写盘。编辑器关闭 / 判负强关时另有立即写盘，这里只是「长时间编辑也不丢」的兜底。
+    /// </summary>
+    private void TickCodePersistence()
+    {
+        float now = Time.unscaledTime;
+        if (now < nextPersistCheckTime)
+            return;
+        nextPersistCheckTime = now + CodePersistIntervalSeconds;
+        PersistLevel3Code(false);
+    }
+
+    /// <summary>
+    /// 把当前编辑器代码写入 Level 3 存档（仅当内存代码确实属于 Level 3 时）。
+    /// 三重守卫：codeOwnerLevel == Level3（代码归属本关）、defaultCodeFilled（内容不是空骨架）、
+    /// GameProgress.CurrentLevel == Level3（玩家此刻仍在 Level 3，离开后内存代码不再代表本关）。
+    /// </summary>
+    /// <param name="force">true = 忽略「内容与上次相同」的短路（关闭 / 退出时用，保证最后一次编辑落盘）。</param>
+    private void PersistLevel3Code(bool force)
+    {
+        if (codeOwnerLevel != CodePersistLevel)
+            return;
+        if (inputField == null)
+            return; // UI 未构建：取不到文本，绝不能把空串写到存档上
+        if (!defaultCodeFilled)
+            return; // 编辑器还没填过内容（关卡切换刚清空的空白态）：绝不能把空文本覆盖掉已有存档
+        // 已经不在 Level 3 时，节流写盘一律跳过（内存代码不再代表本关）；
+        // 但关闭编辑器 / 切关这类「最后一次落盘」必须放行，否则玩家刚写的代码会随内存一起丢掉。
+        if (!force && GameProgress.CurrentLevel != CodePersistLevel)
+            return;
+
+        string code = GetFullCode();
+        if (code == null)
+            return;
+        if (code.Length == 0 && !force)
+            return; // 节流写盘不写空文本（分块重建等瞬时态可能读到空串，绝不能把存档抹成空白）
+        // 关闭 / 切关这类「最后一次落盘」放行空文本：玩家主动全选删空，就应记住「空白」这个结果
+        if (!force && code == lastPersistedLevel3Code)
+            return;
+        if (code.Length > MaxPersistedCodeChars)
+            code = code.Substring(0, MaxPersistedCodeChars);
+
+        PlayerPrefs.SetString(Level3CodePrefKey, code);
+        PlayerPrefs.SetInt(Level3CodeFlagPrefKey, 1); // 标记「玩家编辑过」，用于区分首次打开
+        PlayerPrefs.Save();
+        lastPersistedLevel3Code = code;
+    }
+
+    /// <summary>读取 Level 3 代码存档；返回 false 表示从未编辑过（首次打开，应显示示范代码）。</summary>
+    private static bool TryLoadLevel3Code(out string code)
+    {
+        code = null;
+        if (PlayerPrefs.GetInt(Level3CodeFlagPrefKey, 0) != 1)
+            return false;
+        code = PlayerPrefs.GetString(Level3CodePrefKey, string.Empty);
+        return code != null;
+    }
+
+    /// <summary>清除 Level 3 代码存档（/lock 回厂重置；编辑器未构建时也可直接调用）。</summary>
+    public static void ClearSavedLevel3Code()
+    {
+        PlayerPrefs.DeleteKey(Level3CodePrefKey);
+        PlayerPrefs.DeleteKey(Level3CodeFlagPrefKey);
+        PlayerPrefs.Save();
+    }
+
+    /// <summary>Level 3 代码存档是否存在（调试 / 指令用）。</summary>
+    public static bool HasSavedLevel3Code()
+    {
+        return PlayerPrefs.GetInt(Level3CodeFlagPrefKey, 0) == 1;
     }
 
     /// <summary>Ctrl+Z / Ctrl+Y 快捷撤销重做：先失焦屏蔽 InputField 原生撤销，避免双重触发。</summary>
@@ -4018,6 +4949,78 @@ public class CodeEditorController : MonoBehaviour
         }
     }
 
+    /// <summary>
+    /// Ctrl+A 全选：按下当帧就把活动分块的整段文本选上，并立刻结束点击落点守卫，
+    /// 否则守卫会在同一帧的 LateUpdate 里把选区重新压成零长度（表现就是「按了 Ctrl+A 没反应」）。
+    /// 选区口径按分块：选中的是当前活动分块的全部文本；未分段（只有 1 块）时即为全文全选。
+    /// uGUI 的单 InputField 选区无法跨块，跨块整篇选中需要自绘选区层，这里不做（会破坏原生拖选 / IME）。
+    /// 本方法只改选区、不改文本、不写撤销栈，因此不会影响 Ctrl+Z / Ctrl+V 的撤销分组。
+    /// </summary>
+    private void HandleSelectAllShortcut()
+    {
+        bool ctrl = Input.GetKey(KeyCode.LeftControl) || Input.GetKey(KeyCode.RightControl);
+        if (!ctrl || !Input.GetKeyDown(KeyCode.A))
+            return;
+        if (ApplySelectAll())
+            selectAllHoldUntil = Time.unscaledTime + SelectAllHoldSeconds;
+    }
+
+    /// <summary>
+    /// 全选保持窗口推进：InputField 真正拿到焦点发生在它自己的 LateUpdate（ActivateInputField 是延迟生效的），
+    /// 那一刻会把光标重置成末尾单点、把刚做好的选区抹掉，所以窗口内下一帧再重申一次，确认选区还在就提前收手。
+    /// </summary>
+    private void TickSelectAllHold()
+    {
+        if (Time.unscaledTime > selectAllHoldUntil)
+            return;
+        InputField target = ActiveField;
+        if (target == null || !target.isFocused || target.text == null)
+            return;
+        int len = target.text.Length;
+        if (target.selectionAnchorPosition == 0 && target.selectionFocusPosition == len)
+        {
+            selectAllHoldUntil = -1000f;   // 选区已稳定，提前结束保持窗口，避免继续和玩家的鼠标拖选抢
+            return;
+        }
+        target.caretPosition = len;
+        target.selectionAnchorPosition = 0;
+        target.selectionFocusPosition = len;
+    }
+
+    /// <summary>把活动分块的整段文本选上；未聚焦时先聚焦。返回 false 表示当前没有可选的输入框。</summary>
+    private bool ApplySelectAll()
+    {
+        InputField target = ActiveField;
+        if (target == null || target.text == null)
+            return false;
+        int len = target.text.Length;
+        if (!target.isFocused)
+        {
+            target.ActivateInputField();   // 延迟到它自己的 LateUpdate 生效，先叫起来
+            target.Select();
+        }
+        // caretPosition 的 setter 内部会把锚点 / 焦点一起改成同值，所以先写 caret，再写选区的两极
+        target.caretPosition = len;
+        target.selectionAnchorPosition = 0;
+        target.selectionFocusPosition = len;
+        // 守卫必须当帧收手：它在 LateUpdate 里是无条件把锚点 / 焦点压成点击处同一下标的
+        if (clickCaretFixGuarding)
+            EndClickGuard();
+        // 拖拽越界抑制在按下鼠标时会记录「合法选区」，全选后指针一动就会被回滚成旧选区，这里一并作废
+        selectionDragInside = false;
+        lastValidSelectionAnchor = -1;
+        lastValidSelectionFocus = -1;
+        // 全选不改文本，但光标落在末尾：冻结跟随，免得视图顺势滚到文档末尾
+        scrollFollowSuppressUntil = Mathf.Max(scrollFollowSuppressUntil, Time.unscaledTime + 0.2f);
+        lastCaretPos = GlobalCaretPosition();
+        lastCaretPosInSeg = Mathf.Clamp(target.caretPosition, 0, len);
+        lastCaretSegIndex = IndexOfField(target);
+        RefreshCursorStatus();
+        if (segments.Count > 1)
+            SetStatus(Localization.Pick("已全选当前分块文本", "Selected current block"), false);
+        return true;
+    }
+
     private void UndoSnapshot()
     {
         if (undoList.Count == 0)
@@ -4035,26 +5038,10 @@ public class CodeEditorController : MonoBehaviour
         undoList.RemoveAt(undoList.Count - 1);
         redoList.Add(current);
         lastCommittedText = prev;
-        // 撤销是「整篇文本换掉」：SetFullCode 重写全部块并把 caret 放到末尾，但输入框此刻还没重新聚焦
-        // （caretPosition 会被内部重置），若照常按 caret 跟随，视图就会跳回文档前面。这里冻结跟随：
-        // 视图保持撤销前的滚动位置，同时设一个短冻结窗口挡住下一帧 Update 里的光标跟随。
-        suppressScrollFollowOnce = true;
-        scrollFollowSuppressUntil = Time.unscaledTime + 0.35f;
-        SetFullCode(prev, prev.Length); // 全文写回（内部按需重新分段并定位光标到末尾）
-        target = ActiveField;
-        if (target != null)
-        {
-            target.ActivateInputField();
-            target.Select();
-        }
-        suppressScrollFollowOnce = true;
-        RefreshCodeView();
-        // 与当前 caret 对齐基准值：否则下一帧 Update 会把「撤销后 caret 落定」当成光标移动再跟随一次，
-        // 而那一瞬输入框可能还没真正拿到焦点（caret 读到 0），视图就跳回文档前面。
-        InputField settled = ActiveField;
-        lastCaretPos = GlobalCaretPosition();
-        lastCaretPosInSeg = settled != null ? Mathf.Clamp(settled.caretPosition, 0, settled.text.Length) : -1;
-        lastCaretSegIndex = settled != null ? IndexOfField(settled) : -1;
+        // 撤销后不再无条件冻结视口：改动位置由「公共前缀 / 公共后缀」解析出来，光标回到被撤销文字所在处；
+        // 该行本来就在可视区域内时视口原地不动，只有超出可视区域才滚到那一行。
+        RestoreHistoryText(current, prev, true);
+        ResetUndoGrouping(); // 撤销后断开分组：紧接着的打字必须独立成块，否则下一次 Ctrl+Z 退不掉
         SetStatus(Localization.Pick("已撤销", "Undone"), false);
     }
 
@@ -4075,21 +5062,9 @@ public class CodeEditorController : MonoBehaviour
         redoList.RemoveAt(redoList.Count - 1);
         undoList.Add(current);
         lastCommittedText = next;
-        suppressScrollFollowOnce = true;                        // 与撤销同理：重做也冻结跟随，避免视图跳回文档前面
-        scrollFollowSuppressUntil = Time.unscaledTime + 0.35f;
-        SetFullCode(next, next.Length);
-        target = ActiveField;
-        if (target != null)
-        {
-            target.ActivateInputField();
-            target.Select();
-        }
-        suppressScrollFollowOnce = true;
-        RefreshCodeView();
-        InputField settled = ActiveField;
-        lastCaretPos = GlobalCaretPosition();
-        lastCaretPosInSeg = settled != null ? Mathf.Clamp(settled.caretPosition, 0, settled.text.Length) : -1;
-        lastCaretSegIndex = settled != null ? IndexOfField(settled) : -1;
+        // 与撤销同理：改动位置解析出来后，视口内原地不动、视口外才滚到改动行，光标落在重新写入文字的末尾。
+        RestoreHistoryText(current, next, false);
+        ResetUndoGrouping(); // 重做后同样断开分组，避免紧接着的输入被并进旧块
         SetStatus(Localization.Pick("已重做", "Redone"), false);
     }
 
@@ -4152,7 +5127,7 @@ public class CodeEditorController : MonoBehaviour
 
     /// <summary>
     /// 状态栏的分段摘要（多块时才有内容，如「段 1-169 | 170-396 |」）：
-    /// 用来一眼核对段边界与斜纹带（禁写区）到底落在第几行 —— 斜纹带异常时不用再猜。
+    /// 用来一眼核对段边界到底落在第几行 —— 分段显示异常时不用再猜。
     /// </summary>
     private string BuildSegmentStatusTag()
     {
@@ -5012,8 +5987,17 @@ public class CodeEditorController : MonoBehaviour
             if (!string.IsNullOrEmpty(prev) && prev != code)
             {
                 undoList.Add(prev);
+                if (undoList.Count > MaxUndoSteps)
+                    undoList.RemoveAt(0);
                 redoList.Clear();
             }
+            // 载入是「整篇替换」：同步已提交文本，并把分组切成 Bulk，
+            // 避免载入后打出的第一个字被并进「载入前」那一格（撤销时会连整个载入一起退掉）。
+            lastCommittedText = code;
+            lastUndoKind = UndoEditKind.Bulk;
+            lastUndoKindTime = Time.unscaledTime;
+            undoGroupStartTime = Time.unscaledTime;
+            pasteIntentUntil = -1000f;
             lastCodeFilePath = path;
             try { RememberPickerDir(System.IO.Path.GetDirectoryName(path)); } catch { }
             SetStatus(Localization.Pick("已打开 ", "Opened ") + System.IO.Path.GetFileName(path)

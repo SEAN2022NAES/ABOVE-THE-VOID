@@ -85,6 +85,7 @@ public class BlockHitIndicator : MonoBehaviour
             // 进度统一显示「剩余 HP / 该方块最大 HP」（递减：N/N → … → 1/N），吃满即死亡不显示 0
             // 蓝色 BOMB 块 maxHits 恒为 1，因此始终显示 1/1（未被击中即已击毁，不会出现中间档）
             infoText.text = "#" + current.BlockId + " " + FlyingBlock.GetTypeText(current.Type) +
+                            BlockTypeCatalog.GetHudHint(current.Type) +
                             "   HP: " + current.RemainingHits + "/" + current.maxHits +
                             "   Center: (" + c.x.ToString("F2") + ", " + c.y.ToString("F2") + ", " + c.z.ToString("F2") + ")";
         }
@@ -99,6 +100,7 @@ public class BlockHitIndicator : MonoBehaviour
         {
             Vector3 c = inside.GeometryCenter;
             insideText.text = "YOU ARE INSIDE A BLOCK  #" + inside.BlockId + " " + FlyingBlock.GetTypeText(inside.Type) +
+                              BlockTypeCatalog.GetHudHint(inside.Type) +
                               "  HP: " + inside.RemainingHits + "/" + inside.maxHits +
                               "  Size: " + inside.size.x.ToString("F1") + "x" + inside.size.y.ToString("F1") + "x" + inside.size.z.ToString("F1") +
                               "  Center: (" + c.x.ToString("F2") + ", " + c.y.ToString("F2") + ", " + c.z.ToString("F2") + ")";

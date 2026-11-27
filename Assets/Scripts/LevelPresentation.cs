@@ -89,7 +89,14 @@ public static class LevelPresentation
         if (spawner == null)
             spawner = UnityEngine.Object.FindObjectOfType<FlyingBlockSpawner>();
         if (spawner != null)
+        {
+            // 主页不出任何方块；五种特殊类型也一并关掉，避免主页残留特殊块（如带动慢动作的青块）
             spawner.bombEnabled = false;
+            spawner.splitEnabled = false;
+            spawner.speedEnabled = false;
+            spawner.healEnabled = false;
+            spawner.coreEnabled = false;
+        }
 
         // 三维坐标轴：主页隐藏（否则透过主页半透明遮罩仍能看到蓝色 X 轴），进入关卡时恢复
         CoordinateAxesDrawer.SetAxesVisibleGlobal(false);
@@ -136,11 +143,22 @@ public static class LevelPresentation
         if (tower != null)
             tower.SetPrintScreenVisible(printScreenVisible);
 
-        // 蓝色 BOMB 块：教学关只出红色 ATTACK 块（仅完整玩法 / API 教学关允许蓝块）
+        // 特殊方块开关：
+        //   bombEnabled   蓝块 BOMB（教学关关闭时只出红色 ATTACK 块，其余特殊类型也一并关闭）
+        //   splitEnabled  紫块 SPLIT 分裂块 —— 非教学关开启
+        //   speedEnabled  青块 SPEED 变速块 —— 非教学关开启
+        //   coreEnabled   金块 CORE 重要块 —— 仅「有生命 / 会判负」的完整玩法关开启，
+        //                 否则教学关里漏一颗金块就直接 GAME OVER，会把刚上手的人直接劝退
         FlyingBlockSpawner spawner = FlyingBlockSpawner.Instance;
         if (spawner == null)
             spawner = UnityEngine.Object.FindObjectOfType<FlyingBlockSpawner>();
         if (spawner != null)
+        {
             spawner.bombEnabled = bombEnabled;
+            spawner.splitEnabled = bombEnabled;
+            spawner.speedEnabled = bombEnabled;
+            spawner.healEnabled = bombEnabled && livesEnabled;
+            spawner.coreEnabled = bombEnabled && livesEnabled;
+        }
     }
 }

@@ -11,12 +11,89 @@ AIGC:
 
 # ABOVE THE VOID - Unity 3D Coordinate System Framework
 
-Current version: **v0.3.0**
+Current version: **v0.3.1**
 
 > **Licence / 许可**：Non-commercial use (study, teaching, research, non-profit open source) is free with
 > attribution and no monetisation of any kind; **commercial use requires a prior written licence**.
 > See [LICENSE](LICENSE) and [LICENSE-COMMERCIAL.md](LICENSE-COMMERCIAL.md). © 2026 Ma Yixiao (Sean Ma). All rights reserved.
 > **非商业用途免费（须署名、禁任何盈利场景），商业用途必须事先取得书面授权。** 详见下方「12. License / 许可」。
+
+### v0.3.1
+
+**Version bump - v0.3.0 to v0.3.1**
+
+- The project version number moves from `v0.3.0` to `v0.3.1` (版本号由 `v0.3.0` 升到 `v0.3.1`): `Assets/Scripts/GameVersion.cs` now holds `Number` = `"0.3.1"`, so `Display` reads `v0.3.1` and the home-screen label reads `版本  v0.3.1` / `Version  v0.3.1`; `ProjectSettings` `bundleVersion` was bumped from `0.3.0` to `0.3.1` to match, and this release is tagged `v0.3.1`.
+
+**More block types - split / core / speed / heal**
+
+- `FlyingBlock.BlockType` now spans six live types: red `ATTACK`, green `HEAL`, blue `BOMB`, purple `SPLIT`, gold `CORE`, cyan `SPEED`, each with its own body colour and its own on-block label.
+- New `Assets/Scripts/BlockTypeCatalog.cs` is the single data exit for a block type: `GetColor` (body colour), `GetTag` (the uppercase label shown on the block, in the HUD and in `TowerObjectInfo.Type`), `GetNameZh` / `GetNameEn`, `GetHintZh` / `GetHintEn` (guide and level wording), `GetHudHint` (the short crosshair marker), `GetKillBonus`, plus the `IsCore` / `IsBomb` / `IsSpeed` / `IsLeakPenalized` predicates. `FlyingBlock.GetTypeColor` / `GetTypeText` now delegate here, so a colour or a wording is changed in exactly one place.
+
+**Split block (purple, `SPLIT`)**
+
+- One laser hit shatters the body instead of peeling a layer: `SplitIntoChildren()` cuts the largest axis into `SplitChildCount` (3) equal slices, each slice shrinks to 0.8 of the other two axes, and every shard keeps flying towards the origin with `splitChildSpeedMin` 1.15 ~ `splitChildSpeedMax` 1.7 times the parent speed, so the shatter is felt as an acceleration.
+- Shards share the parent `BlockId` as a group id, and `IsPositionFree(center, halfExtents, ignore, splitGroup)` skips same-group pairs, so freshly born shards never block each other (or the dying parent) in the very frame they appear. Shards cannot split again (`IsSplitter` is false for them), carry 1 HP and are counted, scored and leak-penalised as purple blocks.
+
+**Core block (gold, `CORE`) - must be hit**
+
+- The core block is the only block whose escape ends the run: reaching the zero plane calls `LivesManager.NotifyCriticalBlockMissed()` → `ApplyCriticalMiss()`, which drops the life counter to 0 and reuses the existing `TriggerGameOver()` chain (best-score submit, `Time.timeScale` 0, spawning suspended, field cleared, defeat panel shown), so there is no second game-over path to keep in sync.
+- It is deliberately readable: gold body, `CORE` label, `[MUST HIT]` appended to the crosshair info in `BlockHitIndicator`, 40 bonus points on a kill, and `coreSpawnGapMax` (22 s) as a punctual guard so a run always meets one within a reasonable window instead of relying on the dice.
+
+**Speed block (cyan, `SPEED`)**
+
+- The body itself flies faster (`speedBlockSpeedMultiplier` 1.9) and carries 1 ~ 3 HP, so it arrives as a tempo spike.
+- Destroying it pays the player back with field-wide slow motion: `FlyingBlockSpawner.PulseSlowMotion(0.35, 2.5)` sets `GlobalSpeedScale`, which multiplies every block's motion in `Update` (`moveDir * speed * GlobalSpeedScale * Time.deltaTime`) instead of touching `Time.timeScale` — the player's laser stays at full speed while the field crawls. Repeat triggers take the slower scale and the longer remaining time, never multiply each other, and `ResetSpeedScale()` runs on clear / reset / level change so no slow motion leaks between levels.
+
+**Heal block (green, `HEAL`)**
+
+- The green block is the only positive pickup: it carries 1 HP, and destroying it restores 1 life through `LivesManager.NotifyBlockDestroyed` → `ApplyHealPickup()` (capped at `maxLives`, HUD flashes a green `+1`). Leaking one costs nothing, so it never turns into a second failure source.
+- It also pays 6 bonus points, and its hint is kept deliberately short: `[HEAL +1]` after the type on the crosshair, matching the `[MUST HIT]` / `[SPLITS x3]` / `[SLOW-MO]` markers.
+
+**Spawning and level gating**
+
+- `PickBlockType()` is now a six-way weighted roll normalised over `attackChance` 160 / `bombChance` 120 / `splitChance` 30 / `coreChance` 12 / `speedChance` 24 / `healChance` 14 (about 44 / 33 / 8 / 3 / 7 / 4 percent), with `bombEnabled` false still collapsing to red `ATTACK` only, and `coreEnabled` plus an expired `coreSpawnGapMax` forcing a `CORE`.
+- `LevelPresentation` keeps the teaching line readable: `splitEnabled` / `speedEnabled` follow `bombEnabled`, while `coreEnabled` and `healEnabled` additionally require `livesEnabled`, so neither winning nor losing a life can happen in a level that does not even show the life bar; the main menu switches all five special types off.
+- Kill scoring flows through `ScoreManager.ApplyKill` → `BlockTypeCatalog.GetKillBonus` (core 40, speed 10, split 8 per body or shard, heal 6), and `BlockTypeCatalog.IsLeakPenalized` keeps the leak penalty on red and purple blocks only, while gold blocks end the run and blue / cyan / green blocks vanish silently.
+
+**Block guide**
+
+- Level 2 - Part 1 keeps its six pages but now ends on the new types: page 5 lists all six colours with hp, tactic and leak consequence, page 6 is a one-glance cheat sheet, and the older face cards no longer claim there are only `ATTACK` and `BOMB` blocks (`PageCount` = 6).
+
+**Code editor - undo grouping**
+
+- The undo stack is no longer one snapshot per keystroke: every snapshot carries an `UndoEditKind` (`Typing`, `Paste`, `Bulk`), and a new snapshot of the same kind inside `UndoCoalesceSeconds` (0.9 s) is folded into the open group instead of starting a new one, so a whole paste is undone by one `Ctrl+Z`.
+- A group never grows past `UndoGroupMaxSpanSeconds` (5 s) for `Paste` / `Bulk`, while typing only merges the last `UndoGroupMaxSpanTypingSeconds` (2 s), so a long handwritten block still steps back in readable chunks instead of vanishing in one press.
+- `Ctrl+V` / `Ctrl+X` register a paste intent (`pasteIntentUntil`) before the text changes, which is what lets a paste of hundreds of lines land as a single `Paste` group even though the field fires many change events.
+
+**Code editor - Level 3 code persistence**
+
+- Level 3 code now survives a defeat and a restart: `Level3CodePrefKey` (`atv.codeEditor.level3Code`) plus `Level3CodeFlagPrefKey` hold the text and the "has been edited" flag, capped at `MaxPersistedCodeChars` (200000), and only Level 3 is persisted — the teaching levels keep their skeleton code.
+- It is written when the editor closes (including the forced close on game over), every `CodePersistIntervalSeconds` (2 s) while the editor is open, and on `OnApplicationQuit` / `OnApplicationFocus(false)`, so closing the window with Alt+F4 does not lose the code either.
+- `codeOwnerLevel` records which level the in-memory buffer belongs to, so the moment a level switch happens the previous level's code is never saved as Level 3; only a first open with no save fills `DEFAULT_CODE`, and `/lock` clears the save together with the font sizes so a factory reset really looks like one.
+
+**Code editor - infinite-loop guards**
+
+- A three-stage guard replaces the old "write `while (true)` and the game is dead" case. Before compiling, `FindObviousInfiniteLoop` rejects a `while (true)` / `for (;;)` whose body contains no `break` / `return` / `throw` / `goto` / `yield` — covering the empty `;` body, `{ }`, a single statement body and a brace block, while `do { ... } while (true);` is left alone and comments / string / char literals are stripped before the scan. The hit is reported as a compile-time RE and the code is never run.
+- `InjectLoopGuards` then inserts `global::LoopGuard.Tick();` at the head of every loop body, and `LoopGuard` budgets `BudgetMilliseconds` (250 ms) of loop time per frame: `BeginFrame()` resets the window before each `Run(tower)` call, so ordinary code never trips it, and an over-budget loop throws `LoopGuardException` that surfaces in the purple RE pane on the very next iteration.
+- A loop that gets past both (for example a slow but finite body) is caught after the fact by `RuntimeFrameBudgetMs` (1000 ms) measured with `Stopwatch` (independent of `Time.timeScale`): `HandleFrameTimeout` stops the runner, writes the RE, and calls `LivesManager.NotifyRuntimeError`, so the run ends with the score kept and a subtitle saying so instead of the game freezing.
+
+**Code editor - selection and caret**
+
+- `Ctrl+A` is taken over by the controller: the native select-all only works on an already focused field, and the click guard collapses the selection to a single point in the same frame, so the selection is re-asserted every frame for `SelectAllHoldSeconds` (0.3 s).
+- After undo / redo the block selection is folded back to a single caret (`historyCaretCollapsePos`, `HistoryCaretCollapseSeconds` 0.45 s), because `ActivateInputField` runs its focus select-all in a later frame and would otherwise leave the whole document highlighted.
+- The red CE pane gained the same 6 px hover-lit pad above its split line as the purple RE pane (`ErrorSplitTopPadHoverAlpha` 0.30), so both panes react the same way to the pointer.
+
+**UI - hover highlight on every button**
+
+- Added `UIHoverWhite`, one shared hover effect for all runtime-built buttons: the fill moves 90 % of the way to white (`whiteRatio`) with an opacity floor (`hoverMinAlpha` 0.62, so a very transparent fill still reads as white), the label is darkened by `labelDarkenRatio` (0.88) so light text stays legible on the white fill, and both are restored exactly on exit (`smoothSpeed` 16, `SnapBackToBase` restores without a fade).
+- Hover is decided by polling the pointer against the button rect every `hoverPollInterval` (0.05 s) with a `hoverSlackPixels` (2 px) tolerance, so a button that appears under a still pointer after a click lights up at once; `PointerEnter` / `PointerExit` stay as the immediate channel.
+- Clicks are forgiving: releasing inside the rect plus `clickSlackPixels` (8 px) still counts, but `pressLeftRect` / `TrackPressSlip` cancel that grace as soon as the pointer leaves the button while held, so dragging across a row of buttons cannot fire the wrong one; `interactable` / `onClick` and the locked grey state are never touched, and a disabled button never lights up.
+- `UIHoverWhiteSweeper` attaches the component to new buttons automatically (it rescans every 0.30 s to 1.50 s in 0.20 steps), skipping any button that already owns a hover highlight (an `EventTrigger` with `PointerEnter` / `PointerExit`) or was explicitly excluded via `ExcludeButton` / `DetachAndExclude`; `CodeSyntaxTutorialController` registers its progress chips through `DetachAndExclude(chipRt.gameObject)` so the chip's own grey / blue / green state colour is never fought over by the global effect, and `hoveredChipIndex` keeps exactly one chip lit while the pointer slides across the row (`ClearChipHover()` on every refresh and when the panel closes).
+
+**Lives and game over reasons**
+
+- `LivesManager` now carries a `GameOverReason` (`Lives`, `CriticalMiss`, `RuntimeError`): the defeat panel subtitle names the actual cause, and a runtime error keeps the current score while the gold core miss still drops the counter straight to 0.
+- `ApplyRuntimeError` / `NotifyRuntimeError` are the entry the editor uses for both the injected loop guard and the frame timeout, and the RE detail is folded into one line and truncated by `TruncateForPanel` (46 chars for the subtitle) so a long stack trace cannot break the panel layout.
 
 ### v0.3.0
 
@@ -516,13 +593,13 @@ The core experience includes a 3D coordinate system, an origin camera, mouse loo
 | Level 0 - Part 1 | Hands-on tutorial: `Q` soul-cam, `WASD` / `Space` / `C` movement, left-click laser, and the "never touch the blue block" rule; ends after 5 kills. |
 | Level 0 - Part 2 | Free play: endless left-click shooting with the early hand-play spawn profile, no code and no life loss. |
 | Level 1 - teaching line | Part 1 programming prologue, Part 2 editor intro (8 pages), Part 3 C# syntax course (49 tasks). |
-| Flying blocks | Axis-aligned blocks travel toward the origin with type-specific colors and behavior. |
-| Score system | Earn points for destroying Attack blocks, receive penalties when Attack blocks leak, and keep Bomb blocks score-neutral. |
-| Lives | A run starts with 5 lives; destroying a Bomb block costs one, and 0 lives shows the defeat panel. |
+| Flying blocks | Axis-aligned blocks travel toward the origin; six live types, each with its own colour and label: red `ATTACK` (1-6 hp, scores, leak costs score), blue `BOMB` (1 hp, costs a life, blocks rays), purple `SPLIT` (shatters into 3 faster shards), gold `CORE` (must be hit, leaking is an instant loss), cyan `SPEED` (flies faster, killing it slows the whole field), green `HEAL` (1 hp, restores a life, no score penalty). All colours / tags / wording live in `BlockTypeCatalog`. |
+| Score system | Earn points for destroying Attack / Split / Speed / Core / Heal blocks (with a per-type kill bonus), receive penalties when Attack or Split blocks leak, and keep Bomb blocks score-neutral. |
+| Lives | A run starts with 5 lives; destroying a Bomb block costs one, destroying a green Heal block restores one (max 5), letting a gold Core block reach the origin plane ends the run immediately, and a runtime error (RE) ends the run with the current score kept; the defeat panel names the actual cause through `GameOverReason`. |
 | Level progression | Levels unlock one after another on completion and stay unlocked across sessions. |
 | Save data | Resume checkpoint, per-level high scores, sensitivity, field of view, and frame rate cap persist across launches. |
 | Developer console | Inspect state and navigate to supported level parts. |
-| Code editor | Press Enter to edit tower code with syntax highlighting, diagnostics, undo/redo, runtime execution, and an in-house `GlobalCode { ... }` block for state that must survive frames. |
+| Code editor | Press Enter to edit tower code with syntax highlighting, diagnostics, undo/redo (grouped so one paste is one `Ctrl+Z`), runtime execution, and an in-house `GlobalCode { ... }` block for state that must survive frames; Level 3 code is saved across sessions, and a three-stage infinite-loop guard (static scan, injected `LoopGuard`, 1 s frame budget) turns a hang into a recoverable RE. |
 | Runtime error pane | Runtime (RE) and compile (CE) errors are shown in their own panes, each with an adaptive height, a hover-lit split band, and its own scrollbar. |
 | Origin hint | A state hint bar at the bottom: `时间已静止 · 按下 E 解锁` while time is frozen and `你所在原点 · 按下 Q 解锁` while the view is locked to the origin. |
 | Pause | Press ESC in any gameplay mode to pause and resume. |

@@ -85,7 +85,7 @@ public class CodeTower : MonoBehaviour
     public struct TowerObjectInfo
     {
         public int Index;        // 编号（FlyingBlock 生成编号，由生成器全局递增分配，非数组下标）
-        public string Type;      // 类型文本：ATTACK（红，击毁加分）/ BOMB（蓝，可击毁但不加分不扣分）/ HEAL（已废弃，不再生成）
+        public string Type;      // 类型文本：ATTACK（红，击毁加分）/ BOMB（蓝，击毁不加分但扣血）/ SPLIT（紫，裂三块）/ CORE（金，漏过判负）/ SPEED（青，击毁慢动作）/ HEAL（绿，击毁回血）
         public int HP;           // 剩余血量（剩余受击层数）
         public Vector3 Position; // 几何中心（世界坐标）
         public Vector3 Velocity; // 速度向量（单位/秒，飞行方向 × 速度）

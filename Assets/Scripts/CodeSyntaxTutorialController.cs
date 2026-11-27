@@ -466,6 +466,7 @@ public class CodeSyntaxTutorialController : MonoBehaviour
     private Text[] chipTexts;          // 进度格文字（索引 = 任务序号）
     private Image[] chipBgs;           // 进度格底色
     private Color[] chipBaseColors;    // 进度格基准色（悬停高亮后据此还原）
+    private int hoveredChipIndex = -1; // 当前处于提亮态的进度格（同一时刻只允许一个，防多格叠加提亮）
     private GameObject hintRoot;       // 编辑器关闭时实机页面正中的进入提示（提示「按下 Enter 打开代码编辑界面」）
     private Text hintText;
 
@@ -1184,8 +1185,24 @@ public class CodeSyntaxTutorialController : MonoBehaviour
     {
         if (panelRoot != null)
             panelRoot.SetActive(visible);
+        if (!visible)
+            ClearChipHover(); // 面板收起时把所有进度格从提亮态还原，避免下次显示停在浅色
         if (hintRoot != null)
             hintRoot.SetActive(false); // 提示条由 SyncVisibility 按编辑器开关单独控制
+    }
+
+    /// <summary>把所有进度格从悬停提亮态还原到各自的状态底色（灰 / 蓝 / 绿）。</summary>
+    private void ClearChipHover()
+    {
+        hoveredChipIndex = -1;
+        if (chipBgs == null || chipBaseColors == null)
+            return;
+        int count = Mathf.Min(chipBgs.Length, chipBaseColors.Length);
+        for (int i = 0; i < count; i++)
+        {
+            if (chipBgs[i] != null)
+                chipBgs[i].color = chipBaseColors[i];
+        }
     }
 
     private void EnsureRefs()
@@ -3168,12 +3185,32 @@ public class CodeSyntaxTutorialController : MonoBehaviour
             return;
 
         Color baseColor = chipBaseColors[index];
-        chipBgs[index].color = on
-            ? new Color(Mathf.Min(1f, baseColor.r * 1.5f + 0.10f),
-                        Mathf.Min(1f, baseColor.g * 1.5f + 0.10f),
-                        Mathf.Min(1f, baseColor.b * 1.5f + 0.10f),
-                        baseColor.a)
-            : baseColor;
+        Color hoverColor = new Color(Mathf.Min(1f, baseColor.r * 1.5f + 0.10f),
+                                     Mathf.Min(1f, baseColor.g * 1.5f + 0.10f),
+                                     Mathf.Min(1f, baseColor.b * 1.5f + 0.10f),
+                                     baseColor.a);
+
+        if (!on)
+        {
+            // 只还原自己；若自己不是当前提亮格也照样确保回到基准色（防止事件乱序残留）
+            chipBgs[index].color = baseColor;
+            if (hoveredChipIndex == index)
+                hoveredChipIndex = -1;
+            return;
+        }
+
+        // 同一时刻只允许一个进度格处于提亮态：长按左右滑动时 UGUI 可能漏发某一格的 PointerExit，
+        // 若不主动清掉上一格，就会同时有多个格子停在提亮色上，表现为整排进度格灰度不一致。
+        if (hoveredChipIndex == index)
+        {
+            chipBgs[index].color = hoverColor;
+            return;
+        }
+        if (hoveredChipIndex >= 0 && hoveredChipIndex < chipBgs.Length && chipBgs[hoveredChipIndex] != null)
+            chipBgs[hoveredChipIndex].color = chipBaseColors[hoveredChipIndex];
+
+        hoveredChipIndex = index;
+        chipBgs[index].color = hoverColor;
     }
 
     private void CompleteCurrentTask()
@@ -3440,6 +3477,8 @@ public class CodeSyntaxTutorialController : MonoBehaviour
         }
 
         // 任务进度格
+        // 每次刷新都按「灰 / 蓝 / 绿」状态语义重写底色，此前提亮态一律作废
+        hoveredChipIndex = -1;
         for (int i = 0; i < MaxChips && chipTexts != null; i++)
         {
             if (chipTexts[i] == null)
@@ -10823,6 +10862,13 @@ public class CodeSyntaxTutorialController : MonoBehaviour
             exit.eventID = UnityEngine.EventSystems.EventTriggerType.PointerExit;
             exit.callback.AddListener(delegate { SetChipHover(chipIndex, false); });
             hover.triggers.Add(exit);
+
+            // 进度格自带「状态底色（灰 = 没做过 / 蓝 = 当前 / 绿 = 已完成）+ EventTrigger 悬停提亮」，
+            // 颜色语义必须完全由上面这套逻辑独占。全局的 UIHoverWhite（悬停变白 + 宽容点击）若也接管
+            // 这一格，就会与本组件每帧写入的提亮色互抢：长按左右滑动掠过多个格子时，被掠过的格子会停在
+            // 提亮中间态、还原也不彻底，表现为一排进度格灰度深浅不一。这里显式登记排除并拆掉可能已被
+            // 扫描器挂上的组件（扫描器侧也会通过「已含 PointerEnter 的 EventTrigger」自动跳过）。
+            UIHoverWhite.DetachAndExclude(chipRt.gameObject);
 
             chipRt.gameObject.SetActive(false);
         }

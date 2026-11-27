@@ -112,6 +112,7 @@ public class ScoreManager : MonoBehaviour
             maxHp = 0;
 
         int gain = killBaseScore + Mathf.RoundToInt(killVolumeFactor * initialVolume) + killBonusPerHp * maxHp;
+        gain += BlockTypeCatalog.GetKillBonus(type); // 特殊类型额外奖励：重要块 40 / 变速块 10 / 分裂块 8（碎块各算一次）
         AddScore(gain);
     }
 

@@ -33,6 +33,42 @@ public class FlyingBlockSpawner : MonoBehaviour
     public int attackChance = 160;
     [Tooltip("炸弹型（蓝）权重：120（在原来 60 的基础上翻倍；可被击毁，但击毁既不加分也不扣分）")]
     public int bombChance = 120;
+    [Tooltip("分裂型（紫）权重：30（激光打成 3 片小紫块继续飞，碎块不再分裂）")]
+    public int splitChance = 30;
+    [Tooltip("重要型（金）权重：12（漏过 0 平面直接 GAME OVER，必须优先打掉）")]
+    public int coreChance = 12;
+    [Tooltip("变速型（青）权重：24（本体飞得明显更快；被击毁后全场短暂慢动作）")]
+    public int speedChance = 24;
+    [Tooltip("恢复型（绿）权重：14（血固定 1，击毁回复 1 点生命，上限 maxLives）")]
+    public int healChance = 14;
+
+    [Header("特殊方块开关（教学关可按需关闭）")]
+    [Tooltip("是否生成紫色分裂块")]
+    public bool splitEnabled = true;
+    [Tooltip("是否生成金色重要块（关掉后 Level 1 / Level 2 等教学关不会被强制判负）")]
+    public bool coreEnabled = true;
+    [Tooltip("是否生成青色变速块")]
+    public bool speedEnabled = true;
+    [Tooltip("是否生成绿色恢复块（只在生命系统启用的关卡有意义）")]
+    public bool healEnabled = true;
+
+    [Header("重要块（CORE）节奏保底")]
+    [Tooltip("两次重要块之间的最长间隔（秒）：超时则下一次生成强制出重要块，保证压力节奏；≤0 表示关闭保底")]
+    public float coreSpawnGapMax = 22f;
+
+    [Header("分裂块（SPLIT）碎块")]
+    [Tooltip("碎块速度相对原速度的下限倍率")]
+    public float splitChildSpeedMin = 1.15f;
+    [Tooltip("碎块速度相对原速度的上限倍率")]
+    public float splitChildSpeedMax = 1.7f;
+
+    [Header("变速块（SPEED）")]
+    [Tooltip("变速块本体速度倍率（相对常规速度区间）")]
+    public float speedBlockSpeedMultiplier = 1.9f;
+    [Tooltip("击毁变速块后的全场速度倍率（1 = 不变，0.35 = 明显慢动作）")]
+    public float slowMotionScale = 0.35f;
+    [Tooltip("慢动作持续时间（真实秒，不受时间缩放影响）")]
+    public float slowMotionSeconds = 2.5f;
 
     [Header("关卡生成开关")]
     [Tooltip("是否生成蓝色 BOMB 块：Level 0（Part 1 / Part 2）与 Level 1 / Level 2 教学关由 LevelPresentation 关闭（只出红色 ATTACK 块），仅 Level 2 - Part 2 API 课与 Level 3 完整玩法保持开启")]
@@ -76,6 +112,20 @@ public class FlyingBlockSpawner : MonoBehaviour
     /// <summary>玩家激光消灭的方块总数（受击吃光死亡计 1；教学 / 统计用）。</summary>
     public int PlayerKills { get; private set; }
 
+    /// <summary>
+    /// 全场速度倍率（1 = 正常）。由「击毁变速块」的慢动作临时压低，按真实时间自动回落。
+    /// 只乘在每块的位移上，不改写各块自身的 speed 字段，因此随时间恢复后手感完全还原。
+    /// </summary>
+    public float GlobalSpeedScale
+    {
+        get { return globalSpeedScale; }
+    }
+
+    private float globalSpeedScale = 1f;
+    private float slowMotionRemain;
+    private float activeSlowScale = 1f;
+    private float coreGapTimer;
+
     private float timer;
     private int nextBlockId = 1;
 
@@ -92,6 +142,9 @@ public class FlyingBlockSpawner : MonoBehaviour
 
     private void Update()
     {
+        // 变速块的慢动作按真实时间衰减（暂停 / 冻结期间照常走完，不会卡在半速状态）
+        UpdateSpeedScale();
+
         // 开场停顿优先于一切生成请求：停顿期间绝不生成（真实时间计时，E 键冻结 / 编辑器暂停期间也照常倒计时）
         if (openingHoldRemain > 0f)
         {
@@ -103,6 +156,10 @@ public class FlyingBlockSpawner : MonoBehaviour
 
         if (!spawningEnabled)
             return; // 主页显示期间不生成任何长方体
+
+        // 重要块节奏计时：只在真正出块的阶段累加，超时后下一次生成强制出重要块
+        coreGapTimer += Time.deltaTime;
+
         timer += Time.deltaTime;
         if (timer >= spawnInterval)
         {
@@ -141,6 +198,7 @@ public class FlyingBlockSpawner : MonoBehaviour
                 Destroy(block.gameObject);
         }
         ActiveBlocks.Clear();
+        ResetSpeedScale(); // 清场同时撤销未走完的慢动作，避免跳关后仍处于减速状态
     }
 
     /// <summary>点击关卡后开始生成：重置开局缓冲（进游戏前 startDelay 秒不生成）。</summary>
@@ -199,6 +257,51 @@ public class FlyingBlockSpawner : MonoBehaviour
     {
         PlayerKills = 0;
         nextBlockId = 1;
+        coreGapTimer = 0f;
+        ResetSpeedScale();
+    }
+
+    // ---------------- 变速块：全场慢动作 ----------------
+
+    /// <summary>
+    /// 触发全场慢动作（变速块被击毁时由 FlyingBlock 调用）。
+    /// 多次触发时取更强（更慢）的倍率、取更长的剩余时长，不叠加倍率，避免连续击毁直接把游戏卡成静止。
+    /// </summary>
+    public void PulseSlowMotion(float scale, float seconds)
+    {
+        float target = Mathf.Clamp(scale, 0.05f, 1f);
+        if (slowMotionRemain <= 0f)
+            activeSlowScale = target;                 // 新一轮慢动作：直接用本次倍率
+        else
+            activeSlowScale = Mathf.Min(activeSlowScale, target); // 持续中再触发：取更慢者
+
+        slowMotionRemain = Mathf.Max(slowMotionRemain, Mathf.Max(0f, seconds));
+        globalSpeedScale = activeSlowScale;
+    }
+
+    /// <summary>清除慢动作，速度倍率立即回到 1（清场 / 跳关 / 重开时调用）。</summary>
+    public void ResetSpeedScale()
+    {
+        slowMotionRemain = 0f;
+        activeSlowScale = 1f;
+        globalSpeedScale = 1f;
+    }
+
+    /// <summary>慢动作计时（真实时间）：到期即恢复 1 倍速。</summary>
+    private void UpdateSpeedScale()
+    {
+        if (slowMotionRemain <= 0f)
+        {
+            if (!Mathf.Approximately(globalSpeedScale, 1f))
+                ResetSpeedScale();
+            return;
+        }
+
+        slowMotionRemain -= Time.unscaledDeltaTime;
+        if (slowMotionRemain <= 0f)
+            ResetSpeedScale();
+        else
+            globalSpeedScale = activeSlowScale;
     }
 
     /// <summary>
@@ -246,11 +349,24 @@ public class FlyingBlockSpawner : MonoBehaviour
     /// <summary>目标 AABB 是否与除 ignore 外的任意活跃长方体重叠（生成与运动防重叠共用）。</summary>
     public bool IsPositionFree(Vector3 center, Vector3 halfExtents, FlyingBlock ignore)
     {
+        return IsPositionFree(center, halfExtents, ignore, 0);
+    }
+
+    /// <summary>
+    /// 同上，但额外忽略「同一颗分裂块产生的碎块」之间的相交判定：
+    /// 碎块出生时彼此紧挨，若互相阻挡会全部原地不动、永远飞不到基地也打不到。
+    /// splitGroup = 0 表示不做分组忽略（普通方块）。
+    /// </summary>
+    public bool IsPositionFree(Vector3 center, Vector3 halfExtents, FlyingBlock ignore, int splitGroup)
+    {
         for (int i = 0; i < ActiveBlocks.Count; i++)
         {
             FlyingBlock other = ActiveBlocks[i];
             if (other == null || other == ignore || other.Destroyed)
                 continue;
+
+            if (splitGroup != 0 && other.SplitGroup == splitGroup)
+                continue; // 同组碎块：互不遮挡
 
             Vector3 oCenter = other.transform.position;
             Vector3 oHalf = other.HalfExtents;
@@ -282,8 +398,12 @@ public class FlyingBlockSpawner : MonoBehaviour
             FlyingBlock block = go.GetComponent<FlyingBlock>();
             FlyingBlock.BlockType type = PickBlockType();
             float speed = Random.Range(speedMin, speedMax);
-            int hp = ResolveHpByType(type); // 按类型定血：蓝色 BOMB 恒为 1，红色 ATTACK 随机 1~6
+            if (BlockTypeCatalog.IsSpeed(type))
+                speed *= Mathf.Max(1f, speedBlockSpeedMultiplier); // 变速块本体明显更快，逼玩家优先处理
+            int hp = ResolveHpByType(type); // 按类型定血：BOMB / SPLIT / CORE 恒为 1，ATTACK 随机 1~6，SPEED 随机 1~3
             block.Init(type, size, spawnPos, speed, nextBlockId, dir, hp);
+            if (BlockTypeCatalog.IsCore(type))
+                coreGapTimer = 0f; // 已出重要块，节奏计时归零
             nextBlockId++;
             ActiveBlocks.Add(block);
             return block;
@@ -293,14 +413,24 @@ public class FlyingBlockSpawner : MonoBehaviour
 
     /// <summary>
     /// 按方块类型决定 HP（受击层数）：
-    ///   - 蓝色 BOMB / 阻碍块：HP 恒为 1，生成时 maxHits = HP = 1，激光命中一次即整块击毁（不产生残骸、不切层）；
-    ///   - 红色 ATTACK / 攻击块：沿用原规则，HP = Random.Range(1, 7) 在 1~6 间等概率随机（恒 ≥ 1）。
-    /// 该函数是 HP 赋值的唯一出口，保证两种类型的血量规则不会互相污染。
+    ///   - 蓝色 BOMB / 紫色 SPLIT（本体）/ 金色 CORE：HP 恒为 1，激光命中一次即整块击毁
+    ///     （分裂块一击即碎并立刻裂成碎块；重要块价值在于"必须打到"，不在耐久）；
+    ///   - 青色 SPEED：HP = Random.Range(1, 4)，1~3 层，打得动但要连打几发；
+    ///   - 红色 ATTACK（默认）：沿用原规则 HP = Random.Range(1, 7)，1~6 层等概率随机。
+    /// 该函数是 HP 赋值的唯一出口，保证各类型血量规则不会互相污染。
     /// </summary>
     private int ResolveHpByType(FlyingBlock.BlockType type)
     {
         if (type == FlyingBlock.BlockType.Bomb)
             return 1; // 蓝色阻碍块：血量恒定 1（一击即毁）
+        if (type == FlyingBlock.BlockType.Split)
+            return 1; // 紫色分裂块：一击即碎，随即裂成多块
+        if (type == FlyingBlock.BlockType.Core)
+            return 1; // 金色重要块：一击即毁（打不到才是失败条件）
+        if (type == FlyingBlock.BlockType.Speed)
+            return Random.Range(1, 4); // 青色变速块：1~3 层
+        if (type == FlyingBlock.BlockType.Heal)
+            return 1; // 绿色恢复块：一击即得，奖励不该被耐久挡在前面
         return Random.Range(1, 7); // 红色攻击块：保持原随机规则 1~6
     }
 
@@ -332,22 +462,63 @@ public class FlyingBlockSpawner : MonoBehaviour
     }
 
     /// <summary>
-    /// 按配置权重选择类型：红(attack) / 蓝(bomb)。绿色 heal 已彻底移除，任何情况下都不会再生成。
-    /// 权重按 attackChance : bombChance 归一化到 100%，roll ∈ [0,100) 必然被其中一支覆盖，
-    /// 不存在"两者之和不足 100 的空白区间"。当前 160 : 120 → 红 57.1%、蓝 42.9%。
-    /// bombEnabled = false（Level 0 Part 1 / Part 2、Level 1 / Level 2 教学关）时只生成红色 ATTACK 块。
+    /// 按配置权重选择类型：红(ATTACK) / 蓝(BOMB) / 紫(SPLIT) / 金(CORE) / 青(SPEED) / 绿(HEAL)。
+    /// 权重按各自 chance 求和归一化，roll 必然落在某一支内，不存在"空白区间"。
+    /// 默认 160 : 120 : 30 : 12 : 24 : 14 → 红 44.4%、蓝 33.3%、紫 8.3%、金 3.3%、青 6.7%、绿 3.9%。
+    /// 额外规则：
+    ///   - bombEnabled = false（教学关）时只生成红色 ATTACK 块，不做任何特殊类型；
+    ///   - 重要块节奏保底：coreGapTimer 超过 coreSpawnGapMax 时强制出金块，避免长时间没有"必须打"的压力块。
     /// </summary>
     private FlyingBlock.BlockType PickBlockType()
     {
         if (!bombEnabled)
-            return FlyingBlock.BlockType.Attack; // 教学关 / 特殊关卡：不出蓝色 BOMB 块
+            return FlyingBlock.BlockType.Attack; // 教学关 / 特殊关卡：只出红色 ATTACK 块
 
-        float total = Mathf.Max(1, attackChance + bombChance);
-        float attackPercent = attackChance * 100f / total; // 归一化后的红色概率（0~100）
-        float roll = Random.Range(0f, 100f);
-        if (roll < attackPercent)
-            return FlyingBlock.BlockType.Attack;
-        return FlyingBlock.BlockType.Bomb;
+        if (coreEnabled && coreSpawnGapMax > 0f && coreGapTimer >= coreSpawnGapMax)
+            return FlyingBlock.BlockType.Core; // 节奏保底：太久没出重要块
+
+        int wAttack = Mathf.Max(0, attackChance);
+        int wBomb = Mathf.Max(0, bombChance);
+        int wSplit = splitEnabled ? Mathf.Max(0, splitChance) : 0;
+        int wCore = coreEnabled ? Mathf.Max(0, coreChance) : 0;
+        int wSpeed = speedEnabled ? Mathf.Max(0, speedChance) : 0;
+        int wHeal = healEnabled ? Mathf.Max(0, healChance) : 0;
+
+        int total = wAttack + wBomb + wSplit + wCore + wSpeed + wHeal;
+        if (total <= 0)
+            return FlyingBlock.BlockType.Attack; // 全被关掉时的兜底
+
+        float roll = Random.Range(0f, total);
+        roll -= wAttack;
+        if (roll < 0f) return FlyingBlock.BlockType.Attack;
+        roll -= wBomb;
+        if (roll < 0f) return FlyingBlock.BlockType.Bomb;
+        roll -= wSplit;
+        if (roll < 0f) return FlyingBlock.BlockType.Split;
+        roll -= wCore;
+        if (roll < 0f) return FlyingBlock.BlockType.Core;
+        roll -= wSpeed;
+        if (roll < 0f) return FlyingBlock.BlockType.Speed;
+        return FlyingBlock.BlockType.Heal;
+    }
+
+    /// <summary>
+    /// 创建分裂块碎块（由 FlyingBlock.SplitIntoChildren 调用）：
+    /// 类型仍为 Split 但标记为碎块（不再分裂），HP 恒为 1，继承源块移动方向与编号，
+    /// 并写入分组号供 IsPositionFree 忽略同组遮挡。受活跃数量上限约束，超限返回 null。
+    /// </summary>
+    public FlyingBlock CreateSplitChild(FlyingBlock source, Vector3 childSize, Vector3 childCenter, Vector3 dir, float moveSpeed, int group)
+    {
+        if (ActiveBlocks.Count >= maxBlocks)
+            return null;
+
+        int blockId = source != null ? source.BlockId : nextBlockId; // 碎块沿用源块编号：HUD 上可看出是同一颗裂开的
+        GameObject go = new GameObject("FlyingBlock_" + blockId, typeof(FlyingBlock));
+        FlyingBlock block = go.GetComponent<FlyingBlock>();
+        block.InitRemnant(FlyingBlock.BlockType.Split, childSize, childCenter, moveSpeed, blockId, dir, childSize, 0, 1);
+        block.MarkAsSplitChild(group);
+        ActiveBlocks.Add(block);
+        return block;
     }
 
     /// <summary>按指定坐标轴边缘面生成点（外边缘朝内偏移半个尺寸，保证初始完全落在范围内）。</summary>

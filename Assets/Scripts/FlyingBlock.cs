@@ -5,7 +5,7 @@ using UnityEngine;
 /// <summary>
 /// 飞行长方体单体（纯代码构建）：
 ///   - 尺寸：长/宽/高为浮点（生成器保证每边 ≥ minSide、三边总和 ≤ 3），使用标准立方体网格 + 加粗线框棱；
-///   - 类型：Attack=红 / Bomb=蓝（Heal=绿 已废弃，生成器不再产出，枚举仅为兼容保留）；
+///   - 类型：Attack=红 / Bomb=蓝 / Split=紫 / Core=金 / Speed=青 / Heal=绿（六种，统一由 BlockTypeCatalog 供色与文案）；
 ///   - 运动：仅沿生成时的单个坐标轴方向朝原点飞行（其余轴坐标不变）；任一 AABB 边缘首次到达任意轴坐标 0 平面时销毁；
 ///   - 防重叠：移动前通过 FlyingBlockSpawner 检测目标 AABB，若与其它长方体相交则本帧原地等待；
 ///   - 高亮：准心指向时整体变亮、线框加粗，并在几何中心显示高亮原点标记；
@@ -22,13 +22,19 @@ using UnityEngine;
 /// </summary>
 public class FlyingBlock : MonoBehaviour
 {
-    /// <summary>长方体类型（用于颜色与 HUD 英文显示）。</summary>
+    /// <summary>长方体类型（颜色与短标签统一由 BlockTypeCatalog 提供）。</summary>
     public enum BlockType
     {
-        Attack, // 攻击型：红
-        Heal,   // 恢复型：绿（已废弃：生成器不再产出，仅为兼容旧引用 / 序列化值保留）
-        Bomb    // 炸弹型：蓝（可被击打并击毁，击毁不加分也不扣分）
+        Attack, // 攻击型：红（血 1~6，击毁加分，漏过扣分）
+        Heal,   // 恢复型：绿（血固定 1，击毁回复 1 点生命，漏过无惩罚）
+        Bomb,   // 炸弹型：蓝（可被击打并击毁，击毁不加分也不扣分，但会挡激光）
+        Split,  // 分裂型：紫（一击打碎，裂成多个小紫块继续飞；碎块不再分裂）
+        Core,   // 重要型：金（必须命中，漏过 0 平面直接 GAME OVER）
+        Speed   // 变速型：青（本体飞得更快，被击毁后全场慢动作）
     }
+
+    /// <summary>分裂块打碎后产生的小块数量（含本体裂片总数，固定 3 份）。</summary>
+    public const int SplitChildCount = 3;
 
     [Header("配置")]
     [Tooltip("尺寸（长/宽/高，浮点，每边 ≥ 0.4，三边和 ≤ 3）")]
@@ -98,6 +104,24 @@ public class FlyingBlock : MonoBehaviour
     private Vector3 initialSize; // 生成时的初始尺寸，用于固定每层厚度（与受击后的当前尺寸无关）
     private bool highlighted;
     private float spawnTime; // 生成时刻（以 Time.time 记录，用于"存活过久静默清除"判定；暂停时 Time.time 不增长故不会误清）
+    private bool splitChild;  // 是否为分裂块打碎后产生的小块（碎块不再分裂）
+    private int splitGroup;   // 同一颗分裂块产生的碎块共享的组号（同组之间不做防重叠检测，否则会互相挡住卡死）
+
+    /// <summary>是否为分裂块本体（碎块返回 false，避免碎块被再次分裂）。</summary>
+    public bool IsSplitter => Type == BlockType.Split && !splitChild;
+
+    /// <summary>是否为分裂块碎块。</summary>
+    public bool IsSplitChild => splitChild;
+
+    /// <summary>碎块分组号（0 = 普通方块，不参与分组忽略）。</summary>
+    public int SplitGroup => splitGroup;
+
+    /// <summary>标记为分裂块碎块并写入分组号（由生成器创建碎块后立即调用）。</summary>
+    public void MarkAsSplitChild(int group)
+    {
+        splitChild = true;
+        splitGroup = group;
+    }
 
     /// <summary>初始化（由生成器调用）。hp = 该块血量（受击层数），恒 ≥ 1：蓝色 BOMB 由生成器固定传 1，红色 ATTACK 为 1~6 随机。</summary>
     public void Init(BlockType type, Vector3 blockSize, Vector3 position, float moveSpeed, int blockId, Vector3 dir, int hp)
@@ -167,6 +191,11 @@ public class FlyingBlock : MonoBehaviour
         if (!RayIntersectsAabb(laserOrigin, rayDir, center - half, center + half, out float tNear, out float tFar))
             return null;
 
+        // 分裂块（紫色，本体）：不吃层切割，而是整块被打碎并裂成若干小块继续飞来。
+        // 碎块由生成器创建（类型仍是 Split，但标记为 splitChild，不会再分裂），返回碎块列表。
+        if (IsSplitter)
+            return SplitIntoChildren();
+
         // 切割主导轴：激光方向的最大分量轴（与白面主导轴规则一致）
         float ax = Mathf.Abs(rayDir.x), ay = Mathf.Abs(rayDir.y), az = Mathf.Abs(rayDir.z);
         int cutAxis = (ax >= ay && ax >= az) ? 0 : (ay >= az ? 1 : 2);
@@ -183,6 +212,9 @@ public class FlyingBlock : MonoBehaviour
             ScoreManager.NotifyBlockDestroyed(Type, InitialVolume, maxHits);
             // 生命值：击毁蓝色 BOMB 块扣生命（红色攻击块不扣血；教学关由 LevelPresentation 关闭生命系统）
             LivesManager.NotifyBlockDestroyed(Type);
+            // 变速块（青色）：被击毁即触发全场慢动作（参数集中在生成器，便于调平衡）
+            if (killerSpawner != null && BlockTypeCatalog.IsSpeed(Type))
+                killerSpawner.PulseSlowMotion(killerSpawner.slowMotionScale, killerSpawner.slowMotionSeconds);
             DestroyBlock("hit_exhausted");
             return new List<FlyingBlock>();
         }
@@ -226,6 +258,65 @@ public class FlyingBlock : MonoBehaviour
         DestroyBlock("hit_layer_consumed");
 
         return remnants;
+    }
+
+    /// <summary>
+    /// 分裂块（紫色本体）被打碎：沿尺寸最大的轴均分成 SplitChildCount 份，每份沿该轴 1/N 厚、
+    /// 其余两轴收缩到 0.8 倍，中心互不重叠；每份以原方向继续飞行，速度在原速度的
+    /// splitChildSpeedMin~splitChildSpeedMax 之间随机。
+    /// 碎块与本体共享分组号，生成器的防重叠检测会忽略同组碎块之间的相交判定，
+    /// 否则紧挨着出生的碎块会互相挡住、永远原地不动。
+    /// </summary>
+    private List<FlyingBlock> SplitIntoChildren()
+    {
+        List<FlyingBlock> children = new List<FlyingBlock>();
+        FlyingBlockSpawner spawner = FlyingBlockSpawner.Instance;
+        if (spawner == null)
+        {
+            DestroyBlock("split_no_spawner");
+            return children;
+        }
+
+        // 打碎分裂块本身算一次击毁：玩家击杀计数 + 按初始体积 / 初始 HP 计分
+        spawner.RegisterPlayerKill();
+        ScoreManager.NotifyBlockDestroyed(Type, InitialVolume, maxHits);
+
+        Vector3 center = transform.position;
+        Vector3 childSize = size;
+
+        // 分裂轴 = 尺寸最大的轴（三轴相等时取 X）
+        int splitAxis = 0;
+        if (size.y > size[splitAxis] + 0.0001f) splitAxis = 1;
+        if (size.z > size[splitAxis] + 0.0001f) splitAxis = 2;
+
+        int count = Mathf.Max(2, SplitChildCount);
+        float sliceThickness = size[splitAxis] / count;
+        const float shrink = 0.8f; // 每片在三个方向都收缩，留出缝隙避免同组碎块包围盒相接
+
+        childSize[splitAxis] = Mathf.Max(0.05f, sliceThickness * shrink);
+        int other1 = (splitAxis + 1) % 3;
+        int other2 = (splitAxis + 2) % 3;
+        childSize[other1] = Mathf.Max(0.05f, size[other1] * shrink);
+        childSize[other2] = Mathf.Max(0.05f, size[other2] * shrink);
+
+        float lowA = center[splitAxis] - size[splitAxis] * 0.5f;
+        int group = BlockId; // 本体编号天然唯一，直接作为碎块分组号
+
+        for (int i = 0; i < count; i++)
+        {
+            Vector3 childCenter = center;
+            childCenter[splitAxis] = lowA + sliceThickness * (i + 0.5f);
+            float childSpeed = speed * UnityEngine.Random.Range(
+                Mathf.Max(0.2f, spawner.splitChildSpeedMin),
+                Mathf.Max(spawner.splitChildSpeedMin, spawner.splitChildSpeedMax));
+            FlyingBlock child = spawner.CreateSplitChild(this, childSize, childCenter, moveDir, childSpeed, group);
+            if (child != null)
+                children.Add(child);
+        }
+
+        Debug.Log("[FlyingBlock] split block #" + BlockId + " shattered into " + children.Count + " pieces (axis=" + splitAxis + ")");
+        DestroyBlock("split_into_children");
+        return children;
     }
 
     /// <summary>射线与轴对齐包围盒求交（slab 法），返回是否命中及进入/离开参数 t。</summary>
@@ -304,16 +395,20 @@ public class FlyingBlock : MonoBehaviour
         }
 
         // 1) 防重叠移动：目标位置若与其它长方体相交则本帧原地等待
-        Vector3 nextPos = transform.position + moveDir * speed * Time.deltaTime;
+        //    全场变速（变速块被击毁触发的慢动作）通过生成器的 GlobalSpeedScale 统一生效，
+        //    这里只读不改，保证每块速度字段本身不被破坏。
         FlyingBlockSpawner spawner = FlyingBlockSpawner.Instance;
-        if (spawner == null || spawner.IsPositionFree(nextPos, HalfExtents, this))
+        float speedScale = spawner != null ? spawner.GlobalSpeedScale : 1f;
+        Vector3 nextPos = transform.position + moveDir * speed * speedScale * Time.deltaTime;
+        if (spawner == null || spawner.IsPositionFree(nextPos, HalfExtents, this, splitGroup))
         {
             transform.position = nextPos;
         }
 
         // 2) 边界销毁：任一 AABB 边缘首次到达任意轴坐标 = 0（0 平面进入长方体）即销毁
-        //    红色攻击方块：抵达/跨过基地 → 按剩余体积扣分；
-        //    蓝色炸弹块：抵达/跨过 0 平面 → 静默清除（不计分、不扣分）
+        //    红块 / 紫块（分裂块本体与碎块）：抵达基地按剩余体积扣分；
+        //    金块（重要块）：漏过即直接 GAME OVER（无视剩余生命值）；
+        //    蓝块（炸弹块）/ 青块（变速块）/ 绿块（恢复块）：静默清除，不计分不扣分。
         Vector3 center = transform.position;
         Vector3 half = HalfExtents;
         Vector3 min = center - half;
@@ -322,11 +417,17 @@ public class FlyingBlock : MonoBehaviour
             (min.y <= 0f && max.y >= 0f) ||
             (min.z <= 0f && max.z >= 0f))
         {
-            // 红色攻击方块抵达基地：按当前剩余体积扣分（被打小的块扣得少）
-            if (Type == BlockType.Attack)
+            if (BlockTypeCatalog.IsLeakPenalized(Type))
             {
                 ScoreManager.NotifyAttackLeaked(Volume);
                 DestroyBlock("edge_reached_zero");
+            }
+            else if (BlockTypeCatalog.IsCore(Type))
+            {
+                // 重要块漏过：立即判负（LivesManager 内部会冻结时间、清场并弹出结算面板）
+                LivesManager.NotifyCriticalBlockMissed();
+                DestroyBlock("core_reached_zero");
+                return;
             }
             else
             {
@@ -659,27 +760,15 @@ public class FlyingBlock : MonoBehaviour
         }
     }
 
-    /// <summary>类型对应颜色：攻击=红、恢复=绿、炸弹=蓝。</summary>
+    /// <summary>类型对应颜色（ATTACK 红 / HEAL 绿 / BOMB 蓝 / SPLIT 紫 / CORE 金 / SPEED 青），统一由 BlockTypeCatalog 维护。</summary>
     public static Color GetTypeColor(BlockType type)
     {
-        switch (type)
-        {
-            case BlockType.Attack: return new Color(1f, 0.25f, 0.25f);
-            case BlockType.Heal:   return new Color(0.25f, 1f, 0.35f);
-            case BlockType.Bomb:   return new Color(0.25f, 0.45f, 1f);
-            default: return Color.white;
-        }
+        return BlockTypeCatalog.GetColor(type);
     }
 
-    /// <summary>类型英文文本（HUD 显示）。</summary>
+    /// <summary>类型短标签（HUD 显示 / TowerObjectInfo.Type / 日志统一使用），统一由 BlockTypeCatalog 维护。</summary>
     public static string GetTypeText(BlockType type)
     {
-        switch (type)
-        {
-            case BlockType.Attack: return "ATTACK";
-            case BlockType.Heal:   return "HEAL";
-            case BlockType.Bomb:   return "BOMB";
-            default: return "UNKNOWN";
-        }
+        return BlockTypeCatalog.GetTag(type);
     }
 }

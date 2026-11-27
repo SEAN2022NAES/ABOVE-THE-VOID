@@ -16,6 +16,21 @@ using UnityEngine.UI;
 /// </summary>
 public class LivesManager : MonoBehaviour
 {
+    /// <summary>
+    /// 本局判负的原因：决定 GAME OVER 面板副标题怎么写（分数一律保留显示）。
+    /// </summary>
+    public enum GameOverReason
+    {
+        /// <summary>生命值耗尽（击毁蓝色 BOMB 块扣光）。</summary>
+        Lives = 0,
+
+        /// <summary>重要方块（金色 CORE）漏过基地，直接判负。</summary>
+        CriticalMiss = 1,
+
+        /// <summary>用户代码运行时错误（RE）：异常，或单帧执行耗时超过上限被判死循环。</summary>
+        RuntimeError = 2
+    }
+
     /// <summary>全局单例（不存在时为 null，所有静态入口均做空判）。</summary>
     public static LivesManager Instance { get; private set; }
 
@@ -65,6 +80,11 @@ public class LivesManager : MonoBehaviour
     private Text gameOverHint;
 
     private float lastDeltaUnscaledTime = -100f;
+
+    // ---------------- 判负原因（GAME OVER 面板副标题） ----------------
+    // 分数在判负时一律保留显示，只在这里区分「为什么死」：生命耗尽 / 重要方块失守 / 代码 RE。
+    private GameOverReason gameOverReason = GameOverReason.Lives;
+    private string gameOverReasonDetail = string.Empty;
 
     // ================= 生命周期 =================
 
@@ -140,15 +160,44 @@ public class LivesManager : MonoBehaviour
 
     /// <summary>
     /// 方块被击毁的上报入口（由 FlyingBlock 在击毁时调用，与 ScoreManager 同一条链路上报）。
-    /// 只有蓝色 BOMB 块会扣生命值；红色 ATTACK 块击毁不加分也不扣血。
+    /// 蓝色 BOMB 块扣生命值；绿色 HEAL 块回复生命值（上限 maxLives）；其余类型不改变生命值。
     /// </summary>
     public static void NotifyBlockDestroyed(FlyingBlock.BlockType type)
     {
         if (Instance == null)
             return;
+        if (type == FlyingBlock.BlockType.Heal)
+        {
+            Instance.ApplyHealPickup();
+            return;
+        }
         if (type != FlyingBlock.BlockType.Bomb)
             return;
         Instance.ApplyBombKillDamage();
+    }
+
+    /// <summary>
+    /// 重要块（金色 CORE）漏过 0 平面：无视剩余生命值，直接判负。
+    /// 由 FlyingBlock 在重要块抵达基地时调用；教学关（生命系统关闭 / gameOverEnabled=false）不会触发，
+    /// 避免教学流程被强制中断。与生命归 0 走同一条 TriggerGameOver 链路（冻结时间、清场、弹结算面板）。
+    /// </summary>
+    public static void NotifyCriticalBlockMissed()
+    {
+        if (Instance == null)
+            return;
+        Instance.ApplyCriticalMiss();
+    }
+
+    /// <summary>
+    /// 用户代码运行时错误（RE）上报入口：由代码编辑器在「单帧执行耗时超上限（疑似死循环）」时调用，
+    /// 判负并弹出 GAME OVER 面板，副标题提示「因 RE 阵亡」，本局得分照常保留显示。
+    /// </summary>
+    /// <param name="detail">RE 详情（会截断后显示在面板上，同时写入日志）。</param>
+    public static void NotifyRuntimeError(string detail)
+    {
+        if (Instance == null)
+            return;
+        Instance.ApplyRuntimeError(detail);
     }
 
     // ================= 内部实现 =================
@@ -166,6 +215,9 @@ public class LivesManager : MonoBehaviour
         IsGameOver = false;
         CurrentLives = Mathf.Max(1, maxLives);
         lastDeltaUnscaledTime = -100f;
+        // 新一局：判负原因回到默认，避免上一局的「RE 阵亡」文案串到本局
+        gameOverReason = GameOverReason.Lives;
+        gameOverReasonDetail = string.Empty;
         if (deltaText != null)
             deltaText.text = string.Empty;
         HideGameOverPanel();
@@ -195,7 +247,92 @@ public class LivesManager : MonoBehaviour
         Debug.Log("[LivesManager] 击毁蓝色 BOMB 块：生命值 -" + loss + "，剩余 " + CurrentLives + " 点。");
 
         if (CurrentLives <= 0 && gameOverEnabled)
+        {
+            // 生命扣光判负：面板副标题显示「生命值已耗尽 + 本局得分」
+            gameOverReason = GameOverReason.Lives;
+            gameOverReasonDetail = string.Empty;
             TriggerGameOver();
+        }
+    }
+
+    /// <summary>
+    /// 绿色 HEAL 块被击毁：回复 1 点生命（不超过 maxLives），HUD 显示绿色 "+1"。
+    /// 生命已满或生命系统关闭时不生效（不刷提示，避免刷屏）。
+    /// </summary>
+    private void ApplyHealPickup()
+    {
+        if (!livesEnabled || IsGameOver)
+            return;
+        if (CurrentLives >= Mathf.Max(1, maxLives))
+            return;
+
+        CurrentLives = Mathf.Min(Mathf.Max(1, maxLives), CurrentLives + 1);
+        lastDeltaUnscaledTime = Time.unscaledTime;
+        RefreshHud();
+
+        if (deltaText != null)
+        {
+            deltaText.text = "+1";
+            deltaText.color = UITheme.Value;
+        }
+
+        Debug.Log("[LivesManager] 击毁绿色 HEAL 块：生命值 +1，当前 " + CurrentLives + " 点。");
+    }
+
+    /// <summary>
+    /// 重要块漏过基地：直接把生命值清零并判负（不受 livesLostPerBombKill 影响，也不看当前剩余生命）。
+    /// 条件：生命系统启用 + 判负开启 + 尚未处于 Game Over。教学关/主页不会走到这里。
+    /// </summary>
+    private void ApplyCriticalMiss()
+    {
+        if (!livesEnabled || IsGameOver || !gameOverEnabled)
+            return;
+
+        int loss = Mathf.Max(1, CurrentLives);
+        CurrentLives = 0;
+        lastDeltaUnscaledTime = Time.unscaledTime;
+        RefreshHud();
+
+        if (deltaText != null)
+        {
+            deltaText.text = "-" + loss;
+            deltaText.color = lifeDangerColor;
+        }
+
+        Debug.Log("[LivesManager] 重要块（金色 CORE）漏过 0 平面：直接判负！");
+        gameOverReason = GameOverReason.CriticalMiss;
+        gameOverReasonDetail = string.Empty;
+        TriggerGameOver();
+    }
+
+    /// <summary>
+    /// 用户代码运行时错误（RE）判负：把生命值直接清零并弹出 GAME OVER 面板，
+    /// 副标题写明「因运行时错误（RE）阵亡」，并保留本局得分。
+    /// 触发来源：CodeEditorController —— ①代码抛异常（原有链路，本来就会 StopRunner + 报错）；
+    ///   ②单帧执行耗时超过 RuntimeFrameBudgetMs（疑似死循环，见 CodeEditorController.HandleFrameTimeout）。
+    /// 教学关（生命系统关闭 / gameOverEnabled=false）与已判负状态下不生效，避免打断教学或重复判负。
+    /// </summary>
+    private void ApplyRuntimeError(string detail)
+    {
+        if (IsGameOver || !livesEnabled || !gameOverEnabled)
+            return;
+
+        CurrentLives = 0;
+        lastDeltaUnscaledTime = Time.unscaledTime;
+        RefreshHud();
+
+        if (deltaText != null)
+        {
+            deltaText.text = Localization.Pick("RE", "RE");
+            deltaText.color = lifeDangerColor;
+        }
+
+        gameOverReason = GameOverReason.RuntimeError;
+        gameOverReasonDetail = detail ?? string.Empty;
+
+        Debug.Log("[LivesManager] 用户代码运行时错误（RE）：直接判负。详情：" +
+                  (string.IsNullOrEmpty(gameOverReasonDetail) ? "(无)" : gameOverReasonDetail));
+        TriggerGameOver();
     }
 
     /// <summary>生命归 0：暂停时间、清场停生成、关闭其它模态，并弹出 GAME OVER 面板。</summary>
@@ -451,11 +588,24 @@ public class LivesManager : MonoBehaviour
 
         if (gameOverSubtitle != null)
         {
-            string livesLabel = Localization.Pick("生命值已耗尽", "Out of lives");
+            // 判负原因：默认「生命值已耗尽」；重要方块失守 / 代码 RE 各自给出对应说明。
+            // 无论哪种死法，底部都保留分数结算，与右上角 SCORE 数值一致。
+            string reason;
+            if (gameOverReason == GameOverReason.RuntimeError)
+                reason = Localization.Pick("因运行时错误（RE）阵亡", "Killed by a runtime error (RE)");
+            else if (gameOverReason == GameOverReason.CriticalMiss)
+                reason = Localization.Pick("重要方块失守", "Critical block lost");
+            else
+                reason = Localization.Pick("生命值已耗尽", "Out of lives");
 
-            // 底部保留分数结算，与右上角 SCORE 数值一致
-            gameOverSubtitle.text = livesLabel + "\n" +
-                                    Localization.Pick("本局得分 ", "SCORE ") + score;
+            string subtitle = reason + "\n" +
+                              Localization.Pick("本局得分 ", "SCORE ") + score;
+
+            // RE 判负额外补一行触发细节（死循环耗时），让玩家知道是代码卡死而不是操作失误
+            if (gameOverReason == GameOverReason.RuntimeError && !string.IsNullOrEmpty(gameOverReasonDetail))
+                subtitle += "\n" + TruncateForPanel(gameOverReasonDetail, 46);
+
+            gameOverSubtitle.text = subtitle;
         }
 
         if (restartLabel != null)
@@ -478,6 +628,19 @@ public class LivesManager : MonoBehaviour
             homeLabel.font = UIFontHelper.LoadForText(homeLabel.text, homeLabel.fontSize);
         if (gameOverHint != null)
             gameOverHint.font = UIFontHelper.LoadForText(gameOverHint.text, gameOverHint.fontSize);
+    }
+
+    /// <summary>面板文本截断：超长细节（如 RE 堆栈）只取前 maxChars 个字符并加省略号，避免撑破排版。</summary>
+    private static string TruncateForPanel(string raw, int maxChars)
+    {
+        if (string.IsNullOrEmpty(raw))
+            return string.Empty;
+
+        // 多行压成一行：堆栈里的换行在居中面板里会撑乱行高
+        string oneLine = raw.Replace("\r", " ").Replace("\n", " ").Trim();
+        if (oneLine.Length <= maxChars)
+            return oneLine;
+        return oneLine.Substring(0, Mathf.Max(1, maxChars)) + "…";
     }
 
     // ================= UI 辅助 =================
