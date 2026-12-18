@@ -303,6 +303,9 @@ public class CodeTower : MonoBehaviour
         }
 
         // 激光视觉：从炮口到最近命中点（未命中则打满射程）；命中任意目标时在端点额外显示火花特效
+        // Death Replay: record this shot (muzzle origin + direction) for core-miss diagnosis
+        DeathReplayController.NotifyLaserShot(origin, dir);
+
         Vector3 endPoint = origin + dir * nearestT;
         SpawnLaserVisual(origin, endPoint, hitBlocks.Count > 0);
 
@@ -310,6 +313,18 @@ public class CodeTower : MonoBehaviour
     }
 
     /// <summary>炮口世界位置（炮管末端炮口小球中心）。</summary>
+    /// <summary>Current aim direction (used by Death Replay sampling).</summary>
+    public Vector3 AimDirection
+    {
+        get { return aimDir; }
+    }
+
+    /// <summary>Current muzzle world position (used by Death Replay sampling).</summary>
+    public Vector3 MuzzlePosition
+    {
+        get { return MuzzleWorldPosition(); }
+    }
+
     private Vector3 MuzzleWorldPosition()
     {
         if (muzzleTip != null)

@@ -155,6 +155,13 @@ public class GameBootstrap : MonoBehaviour
             lives.AddComponent<LivesManager>();
         }
 
+        // 15.5 死亡回放（环形记录最近数秒方块状态，金块漏过判负后以鬼影重演并给出诊断）
+        if (FindObjectOfType<DeathReplayController>() == null)
+        {
+            GameObject replay = new GameObject("DeathReplay");
+            replay.AddComponent<DeathReplayController>();
+        }
+
         // 16. ESC 全局优先级分发器（全项目唯一 ESC 判定点）：
         //     编辑器打开 → 关编辑器；指令框打开 → 关指令框；Game Over → 回主页；
         //     主页可见 → 前台打开指令框（不暂停）；关卡内 → 开 / 关暂停面板

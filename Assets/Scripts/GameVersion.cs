@@ -8,7 +8,7 @@
 public static class GameVersion
 {
     /// <summary>语义化版本号（不带 v 前缀），与 PlayerSettings 的 bundleVersion 保持一致。</summary>
-    public const string Number = "0.3.1";
+    public const string Number = "0.3.2";
 
     /// <summary>带 v 前缀的展示用版本号，如 v0.3.1。</summary>
     public const string Display = "v" + Number;

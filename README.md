@@ -11,12 +11,42 @@ AIGC:
 
 # ABOVE THE VOID - Unity 3D Coordinate System Framework
 
-Current version: **v0.3.1**
+Current version: **v0.3.2**
 
 > **Licence / 许可**：Non-commercial use (study, teaching, research, non-profit open source) is free with
 > attribution and no monetisation of any kind; **commercial use requires a prior written licence**.
 > See [LICENSE](LICENSE) and [LICENSE-COMMERCIAL.md](LICENSE-COMMERCIAL.md). © 2026 Ma Yixiao (Sean Ma). All rights reserved.
 > **非商业用途免费（须署名、禁任何盈利场景），商业用途必须事先取得书面授权。** 详见下方「12. License / 许可」。
+
+### v0.3.2
+
+**Version bump - v0.3.1 to v0.3.2**
+
+- The project version number moves from `v0.3.1` to `v0.3.2` (版本号由 `v0.3.1` 升到 `v0.3.2`): `Assets/Scripts/GameVersion.cs` now holds `Number` = `"0.3.2"`, so `Display` reads `v0.3.2` and the home-screen label reads `版本  v0.3.2` / `Version  v0.3.2`; `ProjectSettings` `bundleVersion` was bumped from `0.3.1` to `0.3.2` to match, and this release is tagged `v0.3.2`.
+
+**Death replay - `Assets/Scripts/DeathReplayController.cs`**
+
+- New `DeathReplayController` (about 1,590 lines, pure code — no prefab and no scene object to keep in sync) keeps the last moment of a run and plays it back on defeat, so game over shows how the field collapsed instead of cutting straight to the panel.
+- It is mounted automatically: `GameBootstrap` (section 15.5) attaches the component at runtime, so dropping the script into the project is enough — no manual wiring in `Main.unity`.
+
+**Shot telemetry - `CodeTower` / `FlyingBlock`**
+
+- `CodeTower` now reports the shot that produced a hit and exposes `AimDirection` / `MuzzlePosition`, so the replay draws the laser from the real muzzle along the real aim instead of guessing.
+- `FlyingBlock` notifies the replay controller when a gold `CORE` block leaks past the zero plane, which is the frame the replay keeps as the cause of the defeat.
+
+**Defeat handover - `LivesManager`**
+
+- `LivesManager` hands the game-over chain over to the replay (`SetGameOverPanelVisible` is now exposed), so the panel is shown when the replay finishes instead of the instant the last life is lost.
+
+**Reproducible Windows build - `Assets/Editor/BuildWin64_031.cs`**
+
+- New editor script `BuildWin64_031`: menu entry `ABOVE THE VOID/打包 Windows 64 位` plus a batchmode entry point (`-executeMethod BuildWin64_031.Build -logFile Logs\build-win64.log`) writing to `Build/v0.3.1/win64`.
+- It pins what each release depends on (Mono2x backend, 1600×900 windowed and resizable, run-in-background, `BuildOptions.None`), collects scenes from `EditorBuildSettings` with a fallback to `Assets/Scenes/Main.unity`, then verifies the exe, the `_Data` folder, `UnityPlayer.dll` and the total package size before exiting with 0 or 1.
+- `Assets/Editor/BuildWin64_032.cs` is the copy of that script for this release: class `BuildWin64_032`, log prefix `[BuildWin64_032]`, `BundleVersion` = `"0.3.2"`, output `Build/v0.3.2/win64`, menu entry `ABOVE THE VOID/打包 Windows 64 位 (v0.3.2)` and batchmode entry `-executeMethod BuildWin64_032.Build`. Older scripts are kept untouched so every past release stays reproducible.
+
+**Housekeeping**
+
+- `Assets/Scenes/Main.unity` carries editor-side re-serialisation only (fileID renumbering, 90 additions / 86 deletions) — no functional change.
 
 ### v0.3.1
 

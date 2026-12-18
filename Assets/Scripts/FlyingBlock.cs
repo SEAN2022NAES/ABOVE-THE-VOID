@@ -425,6 +425,8 @@ public class FlyingBlock : MonoBehaviour
             else if (BlockTypeCatalog.IsCore(Type))
             {
                 // 重要块漏过：立即判负（LivesManager 内部会冻结时间、清场并弹出结算面板）
+                // Death Replay: snapshot this core block before the arena is cleared
+                DeathReplayController.NotifyCoreMissed(this);
                 LivesManager.NotifyCriticalBlockMissed();
                 DestroyBlock("core_reached_zero");
                 return;

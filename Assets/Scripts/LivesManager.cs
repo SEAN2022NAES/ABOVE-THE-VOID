@@ -378,12 +378,17 @@ public class LivesManager : MonoBehaviour
         if (gameOverRoot != null)
             gameOverRoot.SetActive(true);
 
+        // Death Replay: if a core-miss snapshot was captured, hide the result panel and
+        // replay the last seconds with ghost blocks (no snapshot => no-op, panel stays visible)
+        DeathReplayController.NotifyGameOverCleared();
+
         Debug.Log("[LivesManager] 生命值归 0，本局判负（GAME OVER）。");
     }
 
     /// <summary>重新开始本关（Game Over 面板按钮 / R 键）。</summary>
     public void RestartLevel()
     {
+        DeathReplayController.StopAndClear();
         HideGameOverPanel();
         IsGameOver = false;
         Time.timeScale = 1f;
@@ -410,6 +415,7 @@ public class LivesManager : MonoBehaviour
     /// <summary>返回主菜单（Game Over 面板按钮 / ESC 键）。</summary>
     public void ReturnToMenu()
     {
+        DeathReplayController.StopAndClear();
         HideGameOverPanel();
         IsGameOver = false;
         Time.timeScale = 1f;
@@ -431,6 +437,16 @@ public class LivesManager : MonoBehaviour
     {
         if (gameOverRoot != null)
             gameOverRoot.SetActive(false);
+    }
+
+    /// <summary>Death Replay 专用：回放期间隐藏结算面板，回放结束再恢复。</summary>
+    public void SetGameOverPanelVisible(bool visible)
+    {
+        if (gameOverRoot == null)
+            return;
+        if (visible && !IsGameOver)
+            return;   // 未判负时不主动弹出结算面板
+        gameOverRoot.SetActive(visible);
     }
 
     // ================= HUD =================
